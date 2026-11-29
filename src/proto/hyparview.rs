@@ -604,7 +604,7 @@ where
 
     /// We received a disconnect message.
     fn on_disconnect(&mut self, peer: PI, details: Disconnect, io: &mut impl IO<PI>) {
-        self.pending_neighbor_requests.remove(&peer);
+        let ended_unwatched = self.end_pending_neighbor_request(&peer);
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         let is_alive = details.alive && !details.left;
@@ -617,11 +617,14 @@ where
         if details.left {
             self.add_tombstone(peer);
         }
+        if ended_unwatched {
+            self.refill_when_alone_without(&peer, io);
+        }
     }
 
     /// A connection was closed by the peer.
     fn handle_connection_closed(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        self.pending_neighbor_requests.remove(&peer);
+        let ended_unwatched = self.end_pending_neighbor_request(&peer);
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         if self.active_view.contains(&peer) {
@@ -630,6 +633,28 @@ where
             self.passive_view.remove(&peer);
             self.peer_data.remove(&peer);
         }
+        if ended_unwatched {
+            self.refill_when_alone_without(&peer, io);
+        }
+    }
+
+    /// The refill of a lone node for a request that just ended: it asks another peer, never the
+    /// peer whose request ended. A refusal comes from a full peer, and a high priority ask makes it
+    /// drop a link; the peer stays in the passive view for the next refill.
+    fn refill_when_alone_without(&mut self, peer: &PI, io: &mut impl IO<PI>) {
+        if self.counted_active_len() == 0 {
+            self.refill_active_from_passive(&[peer], io);
+        }
+    }
+
+    /// End the pending request to `peer`. It returns `true` when a request ended that no refill
+    /// timer watches: the ask of a `ForwardJoin` and a request of the application have none, or
+    /// only the slow [`Timer::NeighborRequestExpired`]. The ended request freed a slot of the
+    /// budget, and a lone node must not wait for that expiry (or for ever) to use it. A refill ask
+    /// has its own [`Timer::PendingNeighborRequest`], and that timer is its retry: an ask at once
+    /// after each refusal would loop at the speed of the network.
+    fn end_pending_neighbor_request(&mut self, peer: &PI) -> bool {
+        self.pending_neighbor_requests.remove(peer) && !self.request_timers.contains_key(peer)
     }
 
     /// Leave the given peers only. Other neighbors are kept and the active view is not refilled.
@@ -856,6 +881,11 @@ where
                     }
                 }
             }
+            // A lone node with 2 or more uncounted peers does not adopt the joiner above, and the
+            // walk can have put the joiner into the passive view. The ask comes after the forward,
+            // so that the walk goes on: an ask before it can make the joiner pending, and the
+            // walk then stops here.
+            self.refill_when_alone(io);
         }
     }
 
@@ -1144,14 +1174,22 @@ where
     }
 
     fn handle_pending_neighbor_timer(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        if let Some(timers) = self.request_timers.get_mut(&peer) {
-            *timers -= 1;
-            if *timers == 0 {
-                self.request_timers.remove(&peer);
-                self.high_asks.remove(&peer);
+        // A peer can hold 2 timers: an ask ended early (a refusal or a failed dial), and the node
+        // asked the same peer again before the first timer ran out. The pending entry then belongs
+        // to the second ask, and only its timer, the last one, ends it.
+        let last_timer = match self.request_timers.get_mut(&peer) {
+            Some(timers) => {
+                *timers -= 1;
+                let last = *timers == 0;
+                if last {
+                    self.request_timers.remove(&peer);
+                    self.high_asks.remove(&peer);
+                }
+                last
             }
-        }
-        if self.pending_neighbor_requests.remove(&peer) {
+            None => true,
+        };
+        if last_timer && self.pending_neighbor_requests.remove(&peer) {
             self.passive_view.remove(&peer);
         }
         // Also when the peer already refused: its `Disconnect` took the entry, and this timer is
@@ -3150,5 +3188,235 @@ mod tests {
             "a high priority request is accepted"
         );
         assert_eq!(neighbors_to(&io, 7), 1, "the node answers the request");
+    }
+
+    // A lone node whose budget is full of low priority requests, and whose passive view then
+    // learns a peer. The refusing peer sent its `ShuffleReply` before its `Disconnect`, so the
+    // reply found no free slot and asked nobody. The `Disconnect` frees the slot, and the requests
+    // of the application have no timer that is short: the next ask would wait for their expiry.
+    fn a_lone_node_with_a_full_budget_and_a_passive_peer() -> (TestState, Io) {
+        let mut a = state(0);
+        let mut io = Io::new();
+        let cap = a.config.active_view_capacity;
+        let asked: Vec<u64> = (1..=cap as u64).collect();
+        a.handle(InEvent::RequestNeighbors(asked.clone()), &mut io);
+        assert_eq!(low_neighbor_requests(&io), asked, "the budget is full");
+        io.clear();
+        recv(
+            &mut a,
+            1,
+            Message::ShuffleReply(ShuffleReply {
+                nodes: vec![PeerInfo { id: 99, data: None }],
+            }),
+            &mut io,
+        );
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the budget is full: no ask yet"
+        );
+        io.clear();
+        (a, io)
+    }
+
+    #[test]
+    fn a_lone_node_asks_a_passive_peer_when_a_refusal_frees_a_slot_of_the_budget() {
+        let (mut a, mut io) = a_lone_node_with_a_full_budget_and_a_passive_peer();
+
+        recv(&mut a, 1, disconnect(true, false), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![99],
+            "the refusal freed a slot: the lone node asks the passive peer at once"
+        );
+    }
+
+    #[test]
+    fn a_lone_node_asks_a_passive_peer_when_a_closed_connection_frees_a_slot_of_the_budget() {
+        let (mut a, mut io) = a_lone_node_with_a_full_budget_and_a_passive_peer();
+
+        a.handle(InEvent::PeerDisconnected(1), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![99],
+            "the close freed a slot: the lone node asks the passive peer at once"
+        );
+    }
+
+    #[test]
+    fn a_lone_node_asks_a_passive_peer_when_a_failed_dial_frees_a_slot_of_the_budget() {
+        let (mut a, mut io) = a_lone_node_with_a_full_budget_and_a_passive_peer();
+
+        a.handle(InEvent::DialFailed(1), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![99],
+            "the failed dial freed a slot: the lone node asks the passive peer at once"
+        );
+    }
+
+    // A lone node holds 2 uncounted peers, so its active view has 2 entries and `ForwardJoin` does
+    // not adopt the joiner. At the passive walk length the joiner goes into the passive view, and
+    // the lone node must ask it, as for every other peer that the passive view learns. The walk
+    // goes on to the other peer as before.
+    #[test]
+    fn a_lone_node_with_two_uncounted_peers_asks_the_peer_that_a_forward_join_teaches_it() {
+        let mut a = with_active(0, &[100, 101]);
+        a.uncounted.insert(100);
+        a.uncounted.insert(101);
+        let mut io = Io::new();
+        assert_eq!(a.config.passive_random_walk_length, Ttl(3));
+
+        recv(&mut a, 100, forward_join(7, 3), &mut io);
+
+        assert!(
+            a.passive_view.contains(&7),
+            "the walk puts the joiner into the passive view"
+        );
+        assert_eq!(
+            high_neighbors(&io),
+            vec![7],
+            "the lone node asks the peer that its passive view learned"
+        );
+        assert_eq!(
+            forward_joins_of(&io, 7),
+            vec![101],
+            "the walk goes on to the other peer"
+        );
+    }
+
+    // A failed dial ends the ask to a peer, and a shuffle teaches the same peer again before the
+    // timer of the first ask runs out: the node asks it again, so it holds 2 timers for that peer.
+    // The first timer must not end the second ask, or the node asks another peer while the second
+    // ask is in flight.
+    #[test]
+    fn the_timer_of_an_earlier_ask_does_not_end_a_later_ask_of_the_same_peer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![2], "the first ask");
+        a.handle(InEvent::DialFailed(2), &mut io);
+        io.clear();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![2], "the same peer is asked again");
+        io.clear();
+        recv(&mut a, 1, shuffle_of(1, &[3], 0), &mut io);
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the second ask is in flight: no ask of the peer 3"
+        );
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the timer of the first ask ran out and the second ask is still in flight: no ask of the peer 3, got {:?}",
+            high_neighbors(&io)
+        );
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+        assert_eq!(
+            high_neighbors(&io),
+            vec![3],
+            "the second ask ran out: the node asks the next passive peer"
+        );
+    }
+
+    // The lifecycle of a high priority ask that nobody answers: its timer ends it, the set of
+    // high priority asks forgets the peer, and the node asks the next passive peer.
+    #[test]
+    fn an_unanswered_high_priority_ask_ends_at_its_timer_and_the_next_passive_peer_is_asked() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![2], "the first ask");
+        recv(&mut a, 1, shuffle_of(1, &[3], 0), &mut io);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![3],
+            "the first ask ran out: the node asks the next passive peer"
+        );
+        assert_eq!(
+            a.high_asks,
+            HashSet::from([3]),
+            "the set of high priority asks holds the new ask only"
+        );
+        assert!(
+            !a.request_timers.contains_key(&2),
+            "the timer of the first ask is spent"
+        );
+        assert!(
+            !a.pending_neighbor_requests.contains(&2) && !a.passive_view.contains(&2),
+            "the first ask is no longer pending, and its peer left the passive view"
+        );
+    }
+
+    // A refused high priority ask has its own timer, and the timer is the retry. A refusal that
+    // asked at once would make a loop at the speed of the network when the only passive peer
+    // refuses every time. A lone node asks 1 time per timer.
+    #[test]
+    fn a_lone_node_whose_only_passive_peer_refuses_every_time_asks_once_per_timer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![2], "the first ask");
+
+        for round in 0..3 {
+            io.clear();
+            recv(
+                &mut a,
+                2,
+                Message::ShuffleReply(ShuffleReply { nodes: vec![] }),
+                &mut io,
+            );
+            recv(&mut a, 2, disconnect(true, false), &mut io);
+            assert!(
+                high_neighbors(&io).is_empty(),
+                "round {round}: a refusal asks nobody, the timer of the refused ask is the retry"
+            );
+            io.clear();
+
+            a.handle(
+                InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+                &mut io,
+            );
+
+            assert_eq!(
+                high_neighbors(&io),
+                vec![2],
+                "round {round}: 1 ask for each timer"
+            );
+        }
+    }
+
+    // A leave by the application does not refill the active view. This is the contract of
+    // `handle_leave`, and the refill of a lone node on a freed slot does not change it.
+    #[test]
+    fn a_leave_of_a_peer_with_a_pending_request_does_not_refill_a_lone_node() {
+        let (mut a, mut io) = a_lone_node_with_a_full_budget_and_a_passive_peer();
+
+        a.handle(InEvent::Leave(vec![1]), &mut io);
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "a leave asks nobody: {:?}",
+            sent(&io)
+        );
     }
 }
