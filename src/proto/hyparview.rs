@@ -482,6 +482,12 @@ where
             match self.pending_joins.get_mut(&from) {
                 // The answer to our `Join` comes on this connection: the disconnect waits.
                 Some(join) => join.peer_sent = true,
+                // The answer to our high priority ask comes on this connection too (a lone node
+                // that a shuffle taught its sender asks that sender in the same step): the
+                // disconnect waits, and the timer of the ask closes the connection if no answer
+                // comes (`handle_pending_neighbor_timer`).
+                None if self.high_asks.contains(&from)
+                    && self.pending_neighbor_requests.contains(&from) => {}
                 None => io.push(OutEvent::DisconnectPeer(from)),
             }
         }
@@ -1018,8 +1024,9 @@ where
         for node in message.nodes {
             self.add_passive(node.id, node.data, io);
         }
-        // A node with no counted active peer asks with high priority, which no peer refuses, so no
-        // loop of refusals follows, and it does not wait for the timer of a request that it made.
+        // A node with no counted active peer asks with high priority, which the protocol does not
+        // let a peer refuse, so no loop of refusals follows, and it does not wait for the timer of
+        // a request that it made.
         if self.counted_active_len() == 0 {
             self.refill_when_alone(io);
             return;
@@ -1185,6 +1192,7 @@ where
         // A peer can hold 2 timers: an ask ended early (a refusal or a failed dial), and the node
         // asked the same peer again before the first timer ran out. The pending entry then belongs
         // to the second ask, and only its timer, the last one, ends it.
+        let was_high_ask = self.high_asks.contains(&peer);
         let last_timer = match self.request_timers.get_mut(&peer) {
             Some(timers) => {
                 *timers -= 1;
@@ -1199,6 +1207,11 @@ where
         };
         if last_timer && self.pending_neighbor_requests.remove(&peer) {
             self.passive_view.remove(&peer);
+            // The disconnect of a peer that we asked with high priority waited for the answer (see
+            // `handle_message`). No answer came and the peer is not active: close it now.
+            if was_high_ask && !self.active_view.contains(&peer) {
+                io.push(OutEvent::DisconnectPeer(peer));
+            }
         }
         // Also when the peer already refused: its `Disconnect` took the entry, and this timer is
         // the retry (see `on_shuffle_reply`).
@@ -3459,6 +3472,64 @@ mod tests {
             high_neighbors(&io).is_empty(),
             "the ask of the peer 5 is in flight: the old expiry asks no second peer, got {:?}",
             high_neighbors(&io)
+        );
+    }
+
+    // A shuffle teaches a lone node the peer that sent it, and the node asks that peer with high
+    // priority. The peer is not active yet, so the cleanup after every message would disconnect it
+    // in the same step, while the answer to the ask comes on that connection. The disconnect waits
+    // for the ask, as it waits for the answer to a `Join`.
+    #[test]
+    fn a_lone_node_does_not_disconnect_the_shuffle_sender_that_it_asks() {
+        let mut a = state(0);
+        let mut io = Io::new();
+
+        recv(&mut a, 1, shuffle_of(1, &[1], 0), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![1],
+            "the node asks the sender at once"
+        );
+        assert_eq!(
+            disconnects(&io, 1),
+            0,
+            "the answer to the ask comes on the connection of the sender"
+        );
+    }
+
+    #[test]
+    fn the_answer_of_the_shuffle_sender_that_a_lone_node_asked_makes_it_active() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[1], 0), &mut io);
+
+        recv(&mut a, 1, neighbor(Priority::High), &mut io);
+
+        assert!(a.active_view.contains(&1), "the answer links the pair");
+        assert_eq!(
+            disconnects(&io, 1),
+            0,
+            "nothing disconnected the peer before or after its answer"
+        );
+    }
+
+    #[test]
+    fn the_shuffle_sender_that_a_lone_node_asked_is_disconnected_when_the_ask_runs_out() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[1], 0), &mut io);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(1)),
+            &mut io,
+        );
+
+        assert_eq!(
+            disconnects(&io, 1),
+            1,
+            "no answer came and the peer is not active: its connection closes now"
         );
     }
 
