@@ -720,12 +720,14 @@ where
                 // our other peers. Look here first if links to the leaver still come back.
                 self.send_disconnect(peer, false, true, io);
             } else if self.pending_joins.contains_key(&peer)
-                || self.held_connections.contains(&peer)
+                || self.pending_neighbor_requests.contains(&peer)
             {
-                // The IO layer still holds the `Join` for the dial, or the connection that a High
-                // ask waited on (a held peer: the tombstone ends the ask, so its timer would not
-                // close the connection). Only this topic drops it: the state level makes this a
-                // `DisconnectPeerTopic` while another topic uses the peer.
+                // The IO layer still holds the `Join` or the `Neighbor` request for the dial, or
+                // the connection that a High ask waited on (a held peer always has a pending
+                // request: the tombstone ends it, so its timer would not close the connection).
+                // A message that goes out after the leave would link the other side to us again.
+                // Only this topic drops it: the state level makes this a `DisconnectPeerTopic`
+                // while another topic uses the peer.
                 io.push(OutEvent::DisconnectPeer(peer));
             }
             self.add_tombstone(peer);
@@ -3751,6 +3753,47 @@ mod tests {
             disconnects(&io, 1),
             1,
             "the leave ends the ask and its hold, so nothing else closes the connection"
+        );
+    }
+
+    // A High ask to a passive peer that sent nothing is a dial: the IO layer holds the queued
+    // `Neighbor` until the dial ends. The application then leaves that peer. The tombstone forgets
+    // the ask in the state, so the leave must drop the dial and its queue, as it does for a `Join`
+    // that waits: a `Neighbor` that goes out after a leave links the other side to us again.
+    #[test]
+    fn a_leave_of_a_peer_with_an_ask_in_flight_drops_its_dial() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(
+            high_neighbors(&io),
+            vec![2],
+            "the node asks the passive peer 2, which has not connected"
+        );
+        io.clear();
+
+        a.handle(InEvent::Leave(vec![2]), &mut io);
+
+        assert_eq!(
+            disconnects(&io, 2),
+            1,
+            "the queued `Neighbor` of the ask must not reach the peer that we left"
+        );
+    }
+
+    #[test]
+    fn a_leave_of_a_peer_with_an_application_request_in_flight_drops_its_dial() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![5]), &mut io);
+        io.clear();
+
+        a.handle(InEvent::Leave(vec![5]), &mut io);
+
+        assert_eq!(
+            disconnects(&io, 5),
+            1,
+            "the queued `Neighbor` of the request must not reach the peer that we left"
         );
     }
 
