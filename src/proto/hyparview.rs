@@ -597,7 +597,12 @@ where
     /// and a lone node must not wait for the application to use the slot. A node with an active
     /// peer does not refill: the application decides when to ask again.
     fn handle_neighbor_request_expired(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        self.pending_neighbor_requests.remove(&peer);
+        // The expiry of a request of the application is not cancelled when the request ends early.
+        // A refill ask to the same peer can be in flight when it runs, and that ask holds a refill
+        // timer: the pending entry is the ask's, and its own timer ends it.
+        if !self.request_timers.contains_key(&peer) {
+            self.pending_neighbor_requests.remove(&peer);
+        }
         self.answered_neighbors.shift_remove(&peer);
         self.refill_when_alone(io);
     }
@@ -3422,6 +3427,38 @@ mod tests {
         assert!(
             !a.pending_neighbor_requests.contains(&2) && !a.passive_view.contains(&2),
             "the first ask is no longer pending, and its peer left the passive view"
+        );
+    }
+
+    // A request of the application ends early (a refusal), and its expiry is still scheduled. A
+    // shuffle then teaches the same peer, the lone node asks it with high priority, and the old
+    // expiry runs inside the retry window of that ask. The expiry belongs to the old request: it
+    // must not end the new ask, or the node asks a second peer while the first ask is in flight.
+    #[test]
+    fn the_expiry_of_an_old_request_does_not_end_a_later_high_priority_ask_of_the_same_peer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![5]), &mut io);
+        recv(&mut a, 5, disconnect(true, false), &mut io);
+        io.clear();
+        recv(&mut a, 1, shuffle_of(1, &[5], 0), &mut io);
+        assert_eq!(
+            high_neighbors(&io),
+            vec![5],
+            "the shuffle taught the peer 5"
+        );
+        recv(&mut a, 1, shuffle_of(1, &[6], 0), &mut io);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(5)),
+            &mut io,
+        );
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the ask of the peer 5 is in flight: the old expiry asks no second peer, got {:?}",
+            high_neighbors(&io)
         );
     }
 
