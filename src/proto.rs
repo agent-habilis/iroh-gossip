@@ -375,6 +375,65 @@ mod test {
         }
     }
 
+    // A join to a full view evicts a counted peer and never the uncounted one. The test beside it
+    // checks only that the uncounted peer is still a neighbor, which also holds when the join is
+    // ignored. This one needs the eviction itself: node 0 starts full with 2 counted peers, and
+    // each join gives `NeighborUp(joiner)` and a counted `NeighborDown` on node 0, and never a
+    // `NeighborDown` of the uncounted peer.
+    #[test]
+    #[traced_test]
+    fn each_join_to_a_full_view_evicts_a_counted_peer_and_never_the_uncounted_one() {
+        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
+        let mut small = Config::default();
+        small.membership.active_view_capacity = 2;
+        let mut roomy = Config::default();
+        roomy.membership.active_view_capacity = 32;
+        let mut network = Network::new(small.clone().into(), rng);
+        network.insert_with_config(0, small);
+        for i in 1..16 {
+            network.insert_with_config(i, roomy.clone());
+        }
+        let t: TopicId = [0u8; 32].into();
+        network.command(0, t, Command::Join(vec![]));
+        network.command(0, t, Command::UncountedPeers(vec![3]));
+        network.command(3, t, Command::Join(vec![0]));
+        network.command(1, t, Command::Join(vec![0]));
+        network.command(2, t, Command::Join(vec![0]));
+        network.run_trips(4);
+        let _ = network.events();
+        let start = network.neighbors(&0, &t).unwrap();
+        assert!(start.contains(&3), "the uncounted peer is a neighbor");
+        assert_eq!(
+            start.iter().filter(|peer| **peer != 3).count(),
+            2,
+            "node 0 starts full with 2 counted peers, got {start:?}"
+        );
+
+        for joiner in 4..16 {
+            network.command(joiner, t, Command::Join(vec![0]));
+            network.run_trips(4);
+            let events: Vec<_> = network.events().filter(|(node, _, _)| *node == 0).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|(_, _, event)| *event == Event::NeighborUp(joiner)),
+                "the join of {joiner} makes it a neighbor of node 0, got {events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|(_, _, event)| matches!(event, Event::NeighborDown(peer) if *peer != 3)),
+                "the join of {joiner} evicts a counted peer, got {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|(_, _, event)| *event == Event::NeighborDown(3)),
+                "the uncounted peer is never evicted, got {events:?}"
+            );
+        }
+    }
+
     #[test]
     #[traced_test]
     fn only_a_named_peer_is_uncounted() {
