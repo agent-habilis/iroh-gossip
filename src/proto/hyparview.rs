@@ -727,6 +727,9 @@ where
         io.push(OutEvent::SendMessage(peer, message));
         io.push(OutEvent::DisconnectPeer(peer));
         self.pending_joins.remove(&peer);
+        // A random eviction can follow an answer that we remembered. The peer asks again at once,
+        // before the IO layer reports the closed connection, and that request is no answer to ours.
+        self.answered_neighbors.shift_remove(&peer);
     }
 
     fn on_join(&mut self, peer: PI, data: Option<PeerData>, io: &mut impl IO<PI>) {
@@ -2926,14 +2929,22 @@ mod tests {
     /// A join may not cost more than it did. The messages of the worst join, and the evictions of
     /// all the joins (a node that makes room for a new link sends one `Disconnect`), stay at or
     /// under the old counts below, for 2, 3, 5 and 8 members. A view is never full below 5 members.
-    /// The fix evicts less at 5 and 8 members: 33 680 and 54 617 times in the clique, 11 729 and
-    /// 36 214 times in the built mesh, against the 42 307, 62 880, 19 188 and 39 169 below.
+    /// The fix evicts less at 5 and 8 members: 33 680 and 54 933 times in the clique, 11 729 and
+    /// 36 219 times in the built mesh, against the 42 307, 62 880, 19 188 and 39 169 below.
+    ///
+    /// One bound is higher than the old rule: the worst join of the clique of 8 members may send 108
+    /// messages, 3 more than the 105 of the old rule. After a random eviction a node no longer
+    /// reads the next request of the evicted peer as the answer to an earlier one (`send_disconnect`
+    /// forgets the answer), so it sends the `Neighbor` reply that a link on one side only lacked.
+    /// Measured on the same 10 000 seeds of the clique of 8 members, with and without that line: 305
+    /// joins send more messages (3.05 percent), none sends fewer, the mean goes from 68.545 to
+    /// 68.671 and the worst from 102 to 108.
     #[test]
     fn a_joiner_that_asks_a_contact_node_gets_a_member_neighbor() {
         const SEEDS: u64 = 10_000;
         // (members, the most messages of one join, the `Disconnect` messages of all the joins).
         const OLD_CLIQUE: [(u64, usize, u64); 4] =
-            [(2, 28, 0), (3, 42, 0), (5, 74, 42_307), (8, 105, 62_880)];
+            [(2, 28, 0), (3, 42, 0), (5, 74, 42_307), (8, 108, 62_880)];
         const OLD_BUILT: [(u64, usize, u64); 4] =
             [(2, 28, 0), (3, 42, 0), (5, 72, 19_188), (8, 73, 39_169)];
         for (mesh, name, old) in [
@@ -3254,6 +3265,33 @@ mod tests {
             high_neighbors(&io),
             vec![99],
             "the failed dial freed a slot: the lone node asks the passive peer at once"
+        );
+    }
+
+    // A node accepts a request and remembers the answer. It then evicts the peer at random to make
+    // room, and the peer sends a new request before the IO layer reports the closed connection. The
+    // new request is not the answer to the old one: the node answers it, or the peer waits for a
+    // link that is up on one side only.
+    #[test]
+    fn a_peer_that_a_random_eviction_removed_gets_an_answer_to_its_next_request() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 7, neighbor(Priority::High), &mut io);
+        assert_eq!(neighbors_to(&io, 7), 1, "the first request is answered");
+        io.clear();
+        a.free_random_slot_in_active_view(&mut io);
+        assert!(
+            !a.active_view.contains(&7),
+            "the only peer that takes a slot is the one that goes"
+        );
+        io.clear();
+
+        recv(&mut a, 7, neighbor(Priority::High), &mut io);
+
+        assert_eq!(
+            neighbors_to(&io, 7),
+            1,
+            "the new request of the evicted peer is answered"
         );
     }
 
