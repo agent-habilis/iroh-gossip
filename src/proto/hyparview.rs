@@ -112,6 +112,62 @@ impl PendingJoin {
     }
 }
 
+/// Who made the request that waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskOrigin {
+    /// `InEvent::RequestNeighbors`. It has its own expiry ([`Timer::NeighborRequestExpired`]).
+    Application,
+    /// The refill from the passive view. It has its own timer ([`Timer::PendingNeighborRequest`]),
+    /// and that timer is its retry.
+    Refill,
+    /// A `Neighbor` that the protocol sends: the ask of a `ForwardJoin`, or the one that adopts a
+    /// peer. It has no timer.
+    Protocol,
+}
+
+/// The priority of a request that waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskPriority {
+    Low,
+    /// `held`: the cleanup after a message of the peer put off the close of its connection,
+    /// because the answer comes on it. The timer of the ask closes the connection if no answer
+    /// comes. Only a High ask can hold one, so a hold without a High ask cannot be built.
+    High {
+        held: bool,
+    },
+}
+
+/// A request that waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlight {
+    origin: AskOrigin,
+    priority: AskPriority,
+}
+
+/// What the node waits for from a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    /// No answer is awaited: the request ended (an answer, a closed connection, a failed dial or
+    /// an expiry), and only a timer can be left.
+    #[default]
+    Idle,
+    /// An answer is awaited. The peer is in [`State::pending_neighbor_requests`].
+    Awaiting(InFlight),
+    /// The peer answered with a `Disconnect`. The refill timer of the ask is the retry, so no other
+    /// trigger asks the peer again before that timer ends.
+    Refused,
+}
+
+/// The request in flight to one peer, and the timers that are left of earlier requests. A request
+/// that ended early leaves its timer, so an older timer must not end a newer request: the owner
+/// of the awaited request decides.
+#[derive(Debug, Default)]
+struct PeerAsk {
+    phase: Phase,
+    /// How many [`Timer::NeighborRequestExpired`] timers of the application are still to run.
+    app_expiries: u32,
+}
+
 /// How many peers the application can name as uncounted. The rest of a longer list is ignored.
 pub(crate) const MAX_UNCOUNTED_PEERS: usize = 4;
 
@@ -343,26 +399,14 @@ pub struct State<PI, RG = ThreadRng> {
     /// pass the free slots. A request of the application or a `ForwardJoin` request has no timer
     /// of this kind, so it counts from `pending_neighbor_requests`.
     request_timers: HashMap<PI, usize>,
-    /// The peers that a refill asked with high priority, until the timer of the ask runs out. A
-    /// node has at most 1 such ask in flight: each one makes a full peer drop a link, and 1 link
-    /// is enough. An ask that the peer answered is not in flight, though its timer still runs. A
-    /// peer that refused stays here until its timer ends, so for up to that time (500 ms) a new
-    /// ask of the same peer by the application reads as in flight: the bound is the timer.
-    high_asks: HashSet<PI>,
-    /// The peers whose disconnect the cleanup after a message put off, because a High ask of the
-    /// peer waits for its answer on the connection of that message. The timer of the ask closes
-    /// the connection if no answer came. A peer that is not here has no connection that we hold: it
-    /// is a dial that can still finish, and no timer cancels it. An entry ends with the pending
-    /// request of its peer (see `forget_pending_request`).
-    held_connections: HashSet<PI>,
-    /// The peers whose pending request is one that the application made (`RequestNeighbors`). The
-    /// timer of an older refill ask of the same peer must not end it: the request has its own expiry.
-    /// An entry ends with the pending request (see `forget_pending_request`).
-    app_requests: HashSet<PI>,
-    /// The peers that answered a refill ask with a `Disconnect`, until the timer of the ask ends.
-    /// The refusal ends the pending entry at once, but the timer is the retry, so no other trigger
-    /// asks the peer again before it ends.
-    refused_asks: HashSet<PI>,
+    /// The request in flight to each peer: its owner, its priority, whether the close of its
+    /// connection is put off, and the expiry timers of the application that are left. A node has
+    /// at most 1 refill ask with high priority in flight: each one makes a full peer drop a link,
+    /// and 1 link is enough. `pending_neighbor_requests` holds a peer exactly while its phase is
+    /// `Phase::Awaiting`; only `begin_ask` and `end_ask` write that set. An entry lives while a
+    /// request is awaited or a timer of the peer is left, and a refill timer is counted in
+    /// `request_timers`, which keeps its own meaning.
+    asks: HashMap<PI, PeerAsk>,
     /// The peers we answered with a `Neighbor` and that did not send us anything since. Oldest first.
     ///
     /// A `Neighbor` message does not say whether it is a request or an answer: a node reads it as an
@@ -425,10 +469,7 @@ where
             stats: Stats::default(),
             pending_neighbor_requests: Default::default(),
             request_timers: Default::default(),
-            high_asks: Default::default(),
-            held_connections: Default::default(),
-            app_requests: Default::default(),
-            refused_asks: Default::default(),
+            asks: Default::default(),
             answered_neighbors: Default::default(),
             pending_joins: Default::default(),
             next_join_generation: 0,
@@ -507,10 +548,10 @@ where
             // The answer to our high priority ask comes on this connection too (a lone node that a
             // shuffle taught its sender asks that sender in the same step): the disconnect waits,
             // and the timer of the ask closes the connection if no answer comes
-            // (`handle_pending_neighbor_timer`). The set records that we hold this connection.
+            // (`handle_pending_neighbor_timer`). The ask records that we hold this connection.
             let ask_waits = self.awaits_high_answer(&from);
             if ask_waits {
-                self.held_connections.insert(from);
+                self.hold(&from);
             }
             if !join_waits && !ask_waits {
                 io.push(OutEvent::DisconnectPeer(from));
@@ -549,8 +590,8 @@ where
     /// The `Join` of this generation got no answer in time. If a disconnect of the peer waited for
     /// it (see [`PendingJoin::disconnect_at_expiry`]) and the peer is still outside the active
     /// view, the peer is disconnected now. If a High ask of the peer still waits for its answer,
-    /// the disconnect goes to that ask: the peer joins `held_connections`, and the timer of the ask
-    /// closes the connection. The timer of an older `Join` does nothing.
+    /// the disconnect goes to that ask: the ask holds the connection, and its timer closes it. The
+    /// timer of an older `Join` does nothing.
     fn handle_join_expired(&mut self, peer: PI, generation: u64, io: &mut impl IO<PI>) {
         let Some(join) = self.pending_joins.get(&peer) else {
             return;
@@ -562,7 +603,7 @@ where
         self.pending_joins.remove(&peer);
         if disconnect && !self.active_view.contains(&peer) {
             if self.awaits_high_answer(&peer) {
-                self.held_connections.insert(peer);
+                self.hold(&peer);
             } else {
                 io.push(OutEvent::DisconnectPeer(peer));
             }
@@ -620,8 +661,8 @@ where
             {
                 continue;
             }
-            self.send_neighbor(peer, Priority::Low, io);
-            self.app_requests.insert(peer);
+            self.send_neighbor(peer, Priority::Low, AskOrigin::Application, io);
+            self.asks.entry(peer).or_default().app_expiries += 1;
             io.push(OutEvent::ScheduleTimer(
                 NEIGHBOR_REQUEST_EXPIRY,
                 Timer::NeighborRequestExpired(peer),
@@ -638,20 +679,18 @@ where
         // The expiry of a request of the application is not cancelled when the request ends early.
         // A refill ask to the same peer can be in flight when it runs, and that ask holds a refill
         // timer: the pending entry is the ask's, and its own timer ends it.
+        self.spend_app_expiry(&peer);
         if !self.request_timers.contains_key(&peer) {
-            self.forget_pending_request(&peer);
+            self.end_ask(&peer, false);
         }
+        self.prune_ask(&peer);
         self.answered_neighbors.shift_remove(&peer);
         self.refill_when_alone(io);
     }
 
     /// We received a disconnect message.
     fn on_disconnect(&mut self, peer: PI, details: Disconnect, io: &mut impl IO<PI>) {
-        let was_pending = self.pending_neighbor_requests.contains(&peer);
-        let ended_unwatched = self.end_pending_neighbor_request(&peer);
-        if was_pending && self.request_timers.contains_key(&peer) {
-            self.refused_asks.insert(peer);
-        }
+        let ended_unwatched = self.end_pending_neighbor_request(&peer, true);
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         let is_alive = details.alive && !details.left;
@@ -671,7 +710,7 @@ where
 
     /// A connection was closed by the peer.
     fn handle_connection_closed(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        let ended_unwatched = self.end_pending_neighbor_request(&peer);
+        let ended_unwatched = self.end_pending_neighbor_request(&peer, false);
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         if self.active_view.contains(&peer) {
@@ -700,8 +739,9 @@ where
     /// budget, and a lone node must not wait for that expiry (or for ever) to use it. A refill ask
     /// has its own [`Timer::PendingNeighborRequest`], and that timer is its retry: an ask at once
     /// after each refusal would loop at the speed of the network.
-    fn end_pending_neighbor_request(&mut self, peer: &PI) -> bool {
-        self.forget_pending_request(peer) && !self.request_timers.contains_key(peer)
+    /// `refusal`: the peer answered with a `Disconnect` (see [`Phase::Refused`]).
+    fn end_pending_neighbor_request(&mut self, peer: &PI, refusal: bool) -> bool {
+        self.end_ask(peer, refusal) && !self.request_timers.contains_key(peer)
     }
 
     /// Leave the given peers only. Other neighbors are kept and the active view is not refilled.
@@ -745,7 +785,7 @@ where
     fn add_tombstone(&mut self, peer: PI) {
         self.passive_view.remove(&peer);
         self.alive_disconnect_peers.remove(&peer);
-        self.forget_pending_request(&peer);
+        self.end_ask(&peer, false);
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         if !self.active_view.contains(&peer) {
@@ -791,7 +831,7 @@ where
         // It is also a new start of the peer. A request that we sent before and that the peer never
         // answered (it died, or it is a restart on a new connection) would stop our answer to this
         // `Join`, and the peer would wait for a link that does not come.
-        self.forget_pending_request(&peer);
+        self.end_ask(&peer, false);
         let already_active = self.active_view.contains(&peer);
         // "A node that receives a join request will start by adding the new
         // node to its active view, even if it has to drop a random node from it. (6)"
@@ -908,7 +948,7 @@ where
             // we only send the Neighbor message. We will add the peer to our active view once we receive a
             // reply from our neighbor.
             // This prevents us adding unreachable peers to our active view.
-            self.send_neighbor(peer_id, Priority::High, io);
+            self.send_neighbor(peer_id, Priority::High, AskOrigin::Protocol, io);
         } else {
             // "ii) If the time to live is equal to PRWL, p will insert the new node into its passive view"
             if message.ttl == self.config.passive_random_walk_length {
@@ -950,7 +990,7 @@ where
         // answer once and not answered, whichever of the two the first one found.
         // A `Neighbor` is the answer to a `Join` that we sent, if one waits.
         self.pending_joins.remove(&from);
-        let was_asked = self.forget_pending_request(&from);
+        let was_asked = self.end_ask(&from, false);
         let was_answered = self.answered_neighbors.shift_remove(&from);
         let is_reply = was_asked || was_answered;
         // This refuses a `High` priority request on purpose, against the HyParView paper: after a
@@ -975,7 +1015,7 @@ where
             // is not a request in flight, so it must not wait in the pending set; the answer is
             // remembered in its own set, so that the next `Neighbor` from this peer is read as an
             // answer (and not answered again).
-            self.forget_pending_request(&from);
+            self.end_ask(&from, false);
             self.remember_answer(from, io);
         }
     }
@@ -1137,26 +1177,136 @@ where
         self.counted_active_len() >= self.config.active_view_capacity
     }
 
-    /// Ends the pending request of a peer, and with it the hold on its connection (see
-    /// [`State::held_connections`]). Every end of the request goes through here: an answer, a
-    /// refusal, a close, the last timer. A hold that outlived its request would let a later ask of
-    /// the same peer close a connection that the node never put off closing.
-    fn forget_pending_request(&mut self, peer: &PI) -> bool {
-        self.held_connections.remove(peer);
-        self.app_requests.remove(peer);
-        self.pending_neighbor_requests.remove(peer)
+    /// A request to `peer` starts to wait for an answer. It returns `false` when one already
+    /// waits (that request stays as it is). Together with `end_ask`, this is the only code that
+    /// writes `pending_neighbor_requests`, so the set and the phase cannot drift apart.
+    fn begin_ask(&mut self, peer: PI, origin: AskOrigin, high: bool) -> bool {
+        if !self.pending_neighbor_requests.insert(peer) {
+            return false;
+        }
+        let priority = if high {
+            AskPriority::High { held: false }
+        } else {
+            AskPriority::Low
+        };
+        self.asks.entry(peer).or_default().phase = Phase::Awaiting(InFlight { origin, priority });
+        self.check_ask(&peer);
+        true
     }
 
-    /// A High ask of the peer is in flight and the peer has not answered it yet.
+    /// The request to `peer` stops waiting: an answer, a refusal, a close, an expiry or the last
+    /// refill timer. It returns whether a request was awaited. A hold ends with its request: a hold
+    /// that outlived it would let a later ask of the same peer close a connection that the node
+    /// never put off closing. `refusal`: the peer answered with a `Disconnect`; while a refill timer
+    /// of the peer runs, the phase is then [`Phase::Refused`], and the refill skips the peer.
+    fn end_ask(&mut self, peer: &PI, refusal: bool) -> bool {
+        let was_awaited = self.pending_neighbor_requests.remove(peer);
+        if was_awaited {
+            let refused = refusal && self.request_timers.contains_key(peer);
+            let ask = self.asks.entry(*peer).or_default();
+            ask.phase = if refused { Phase::Refused } else { Phase::Idle };
+            self.prune_ask(peer);
+        }
+        self.check_ask(peer);
+        was_awaited
+    }
+
+    /// Whether a timer of the peer is left that can still end a request: a refill timer or an
+    /// expiry of the application. This alone decides when the record of a peer ends.
+    fn timers_outstanding(&self, peer: &PI) -> bool {
+        self.request_timers.contains_key(peer)
+            || self.asks.get(peer).is_some_and(|ask| ask.app_expiries > 0)
+    }
+
+    /// Drop the record of a peer when nothing is awaited and no timer is left.
+    fn prune_ask(&mut self, peer: &PI) {
+        let drop_it = self.asks.get(peer).is_some_and(|ask| {
+            !matches!(ask.phase, Phase::Awaiting(_)) && !self.timers_outstanding(peer)
+        });
+        if drop_it {
+            self.asks.remove(peer);
+        }
+    }
+
+    /// One expiry timer of the application ran. It returns `true` for the last one of the peer.
+    fn spend_app_expiry(&mut self, peer: &PI) -> bool {
+        match self.asks.get_mut(peer) {
+            Some(ask) if ask.app_expiries > 1 => {
+                ask.app_expiries -= 1;
+                false
+            }
+            Some(ask) => {
+                ask.app_expiries = 0;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// The request that waits for `peer` was made by the application.
+    fn awaits_application(&self, peer: &PI) -> bool {
+        matches!(
+            self.asks.get(peer).map(|ask| ask.phase),
+            Some(Phase::Awaiting(InFlight {
+                origin: AskOrigin::Application,
+                ..
+            }))
+        )
+    }
+
+    /// A refill ask with high priority waits for the answer of `peer`.
     fn awaits_high_answer(&self, peer: &PI) -> bool {
-        self.high_asks.contains(peer) && self.pending_neighbor_requests.contains(peer)
+        matches!(
+            self.asks.get(peer).map(|ask| ask.phase),
+            Some(Phase::Awaiting(InFlight {
+                origin: AskOrigin::Refill,
+                priority: AskPriority::High { .. },
+            }))
+        )
     }
 
-    /// A refill ask with high priority that its peer has not answered, and whose timer still runs.
+    /// The close of the connection of `peer` is put off for the High ask that waits for it.
+    fn is_held(&self, peer: &PI) -> bool {
+        matches!(
+            self.asks.get(peer).map(|ask| ask.phase),
+            Some(Phase::Awaiting(InFlight {
+                priority: AskPriority::High { held: true },
+                ..
+            }))
+        )
+    }
+
+    /// Put off the close of the connection of `peer`, because the answer to the High ask that
+    /// waits for it comes on that connection.
+    fn hold(&mut self, peer: &PI) {
+        if let Some(PeerAsk {
+            phase:
+                Phase::Awaiting(InFlight {
+                    priority: AskPriority::High { held },
+                    ..
+                }),
+            ..
+        }) = self.asks.get_mut(peer)
+        {
+            *held = true;
+        }
+    }
+
+    /// A refill ask with high priority that its peer has not answered. A node has 1 at a time.
     fn high_ask_in_flight(&self) -> bool {
-        self.high_asks
-            .iter()
-            .any(|peer| self.pending_neighbor_requests.contains(peer))
+        self.asks.keys().any(|peer| self.awaits_high_answer(peer))
+    }
+
+    /// The set and the phase of a peer agree. A peer in the set with no record is allowed: a test
+    /// can write the set directly.
+    fn check_ask(&self, peer: &PI) {
+        if let Some(ask) = self.asks.get(peer) {
+            debug_assert_eq!(
+                matches!(ask.phase, Phase::Awaiting(_)),
+                self.pending_neighbor_requests.contains(peer),
+                "the pending set and the phase of a peer must agree"
+            );
+        }
     }
 
     /// How many peers of the active view take a slot: all but the uncounted ones.
@@ -1218,7 +1368,12 @@ where
         // A peer that refused is not asked again before the timer of its ask ends: the timer is the
         // retry. A failed dial is not a refusal: the peer left the passive view, and a peer that a
         // shuffle teaches again is a new candidate.
-        skip_peers.extend(self.refused_asks.iter());
+        skip_peers.extend(
+            self.asks
+                .iter()
+                .filter(|(_, ask)| ask.phase == Phase::Refused)
+                .map(|(peer, _)| peer),
+        );
 
         // An uncounted peer takes no slot, so a node with only such peers has no neighbor. It asks
         // with high priority, which a full peer must accept: with low priority every full peer
@@ -1235,10 +1390,7 @@ where
             .pick_random_without(&skip_peers, &mut self.rng)
             .copied()
         {
-            if priority == Priority::High {
-                self.high_asks.insert(node);
-            }
-            self.send_neighbor(node, priority, io);
+            self.send_neighbor(node, priority, AskOrigin::Refill, io);
             // schedule a timer that checks if the node replied with a neighbor message,
             // otherwise try again with another passive node.
             io.push(OutEvent::ScheduleTimer(
@@ -1253,21 +1405,25 @@ where
         // A peer can hold 2 timers: an ask ended early (a refusal or a failed dial), and the node
         // asked the same peer again before the first timer ran out. The pending entry then belongs
         // to the second ask, and only its timer, the last one, ends it.
-        let was_held = self.held_connections.contains(&peer);
+        let was_held = self.is_held(&peer);
         let last_timer = match self.request_timers.get_mut(&peer) {
             Some(timers) => {
                 *timers -= 1;
                 let last = *timers == 0;
                 if last {
                     self.request_timers.remove(&peer);
-                    self.high_asks.remove(&peer);
-                    self.refused_asks.remove(&peer);
+                    // The retry that a refusal waited for is spent.
+                    if let Some(ask) = self.asks.get_mut(&peer) {
+                        if ask.phase == Phase::Refused {
+                            ask.phase = Phase::Idle;
+                        }
+                    }
                 }
                 last
             }
             None => true,
         };
-        if last_timer && !self.app_requests.contains(&peer) && self.forget_pending_request(&peer) {
+        if last_timer && !self.awaits_application(&peer) && self.end_ask(&peer, false) {
             self.passive_view.remove(&peer);
             // Only a connection that we hold closes here: the disconnect after a message of the
             // peer waited for this answer (see `handle_message`). A peer that sent nothing is a
@@ -1280,6 +1436,7 @@ where
                 }
             }
         }
+        self.prune_ask(&peer);
         // Also when the peer already refused: its `Disconnect` took the entry, and this timer is
         // the retry (see `on_shuffle_reply`).
         self.refill_active_from_passive(&[], io);
@@ -1361,7 +1518,7 @@ where
         self.insert_peer_info((peer, data).into(), io);
         if self.active_view.contains(&peer) {
             if reply {
-                self.send_neighbor(peer, priority, io);
+                self.send_neighbor(peer, priority, AskOrigin::Protocol, io);
             }
             return true;
         }
@@ -1395,13 +1552,19 @@ where
             debug!(other = ?peer, "add to active view");
             io.push(OutEvent::EmitEvent(Event::NeighborUp(peer)));
             if reply {
-                self.send_neighbor(peer, priority, io);
+                self.send_neighbor(peer, priority, AskOrigin::Protocol, io);
             }
         }
     }
 
-    fn send_neighbor(&mut self, peer: PI, priority: Priority, io: &mut impl IO<PI>) {
-        if self.pending_neighbor_requests.insert(peer) {
+    fn send_neighbor(
+        &mut self,
+        peer: PI,
+        priority: Priority,
+        origin: AskOrigin,
+        io: &mut impl IO<PI>,
+    ) {
+        if self.begin_ask(peer, origin, priority == Priority::High) {
             let message = Message::Neighbor(Neighbor {
                 priority,
                 data: self.me_data.clone(),
@@ -3495,10 +3658,12 @@ mod tests {
             vec![3],
             "the first ask ran out: the node asks the next passive peer"
         );
-        assert_eq!(
-            a.high_asks,
-            HashSet::from([3]),
-            "the set of high priority asks holds the new ask only"
+        io.clear();
+        recv(&mut a, 1, shuffle_of(1, &[4], 0), &mut io);
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the ask of the peer 3 is in flight: no second high priority ask, got {:?}",
+            high_neighbors(&io)
         );
         assert!(
             !a.request_timers.contains_key(&2),
@@ -3941,9 +4106,10 @@ mod tests {
         let mut a = state(0);
         let mut io = Io::new();
         recv(&mut a, 1, shuffle_of(1, &[1], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![1], "the node asks the sender");
         assert_eq!(
-            a.held_connections,
-            HashSet::from([1]),
+            disconnects(&io, 1),
+            0,
             "the cleanup put the disconnect of the sender off"
         );
         io.clear();
@@ -3955,7 +4121,6 @@ mod tests {
         let (mut a, mut io) = a_lone_node_that_holds_the_connection_of_its_shuffle_sender();
 
         recv(&mut a, 1, neighbor(Priority::High), &mut io);
-        assert!(a.held_connections.is_empty(), "the answer ends the hold");
 
         a.handle(
             InEvent::TimerExpired(Timer::PendingNeighborRequest(1)),
@@ -3969,8 +4134,18 @@ mod tests {
         let (mut a, mut io) = a_lone_node_that_holds_the_connection_of_its_shuffle_sender();
 
         recv(&mut a, 1, disconnect(true, false), &mut io);
+        io.clear();
 
-        assert!(a.held_connections.is_empty(), "the refusal ends the hold");
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(1)),
+            &mut io,
+        );
+
+        assert_eq!(
+            disconnects(&io, 1),
+            0,
+            "the refusal ended the ask and its hold: the timer closes nothing"
+        );
     }
 
     #[test]
@@ -3978,8 +4153,18 @@ mod tests {
         let (mut a, mut io) = a_lone_node_that_holds_the_connection_of_its_shuffle_sender();
 
         a.handle(InEvent::PeerDisconnected(1), &mut io);
+        io.clear();
 
-        assert!(a.held_connections.is_empty(), "the close ends the hold");
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(1)),
+            &mut io,
+        );
+
+        assert_eq!(
+            disconnects(&io, 1),
+            0,
+            "the close ended the ask and its hold: the timer closes nothing"
+        );
     }
 
     #[test]
@@ -3991,8 +4176,11 @@ mod tests {
             &mut io,
         );
 
-        assert!(a.held_connections.is_empty(), "the timer ends the hold");
-        assert_eq!(disconnects(&io, 1), 1, "and closes the held connection");
+        assert_eq!(
+            disconnects(&io, 1),
+            1,
+            "no answer came: the timer closes the held connection"
+        );
     }
 
     // A refused high priority ask has its own timer, and the timer is the retry. A refusal that
