@@ -590,8 +590,9 @@ where
     /// The `Join` of this generation got no answer in time. If a disconnect of the peer waited for
     /// it (see [`PendingJoin::disconnect_at_expiry`]) and the peer is still outside the active
     /// view, the peer is disconnected now. If a High ask of the peer still waits for its answer,
-    /// the disconnect goes to that ask: the ask holds the connection, and its timer closes it. The
-    /// timer of an older `Join` does nothing.
+    /// the disconnect goes to that ask when the peer sent a message: the ask holds the connection,
+    /// and its timer closes it. After a failed dial there is no connection to hold, and the timer
+    /// of the ask must not cancel the dial of the ask. The timer of an older `Join` does nothing.
     fn handle_join_expired(&mut self, peer: PI, generation: u64, io: &mut impl IO<PI>) {
         let Some(join) = self.pending_joins.get(&peer) else {
             return;
@@ -600,10 +601,15 @@ where
             return;
         }
         let disconnect = join.disconnect_at_expiry();
+        // A connection exists only when the peer sent a message. A failed dial leaves the frame of
+        // the `Join` queued and no connection to hold.
+        let connection_sent = join.peer_sent;
         self.pending_joins.remove(&peer);
         if disconnect && !self.active_view.contains(&peer) {
             if self.awaits_high_answer(&peer) {
-                self.hold(&peer);
+                if connection_sent {
+                    self.hold(&peer);
+                }
             } else {
                 io.push(OutEvent::DisconnectPeer(peer));
             }
@@ -679,8 +685,10 @@ where
         // The expiry of a request of the application is not cancelled when the request ends early.
         // A refill ask to the same peer can be in flight when it runs, and that ask holds a refill
         // timer: the pending entry is the ask's, and its own timer ends it.
-        self.spend_app_expiry(&peer);
-        if !self.request_timers.contains_key(&peer) {
+        // The last expiry of the peer ends the request of the application, with an older refill
+        // timer left or not. An older expiry does not end a newer request. The ask of a refill is
+        // the one that its own timer ends.
+        if self.spend_app_expiry(&peer) && !self.awaits_refill(&peer) {
             self.end_ask(&peer, false);
         }
         self.prune_ask(&peer);
@@ -759,13 +767,12 @@ where
                 // `send_disconnect` sends a `ShuffleReply` first, so the far side learns some of
                 // our other peers. Look here first if links to the leaver still come back.
                 self.send_disconnect(peer, false, true, io);
-            } else if self.pending_joins.contains_key(&peer)
-                || self.pending_neighbor_requests.contains(&peer)
-            {
-                // The IO layer still holds the `Join` or the `Neighbor` request for the dial, or
-                // the connection that a High ask waited on (a held peer always has a pending
-                // request: the tombstone ends it, so its timer would not close the connection).
-                // A message that goes out after the leave would link the other side to us again.
+            } else {
+                // The IO layer can still hold a `Join` or a `Neighbor` request for a dial, or the
+                // connection that a High ask waited on. The state may have forgotten the request
+                // already (the refill timer ends it and keeps the dial), so no pending entry is
+                // needed: a leave drops the in-flight work of every peer that is not active. A
+                // message that goes out after the leave would link the other side to us again.
                 // Only this topic drops it: the state level makes this a `DisconnectPeerTopic`
                 // while another topic uses the peer.
                 io.push(OutEvent::DisconnectPeer(peer));
@@ -1249,6 +1256,17 @@ where
             self.asks.get(peer).map(|ask| ask.phase),
             Some(Phase::Awaiting(InFlight {
                 origin: AskOrigin::Application,
+                ..
+            }))
+        )
+    }
+
+    /// A request of the refill waits for the answer of `peer`.
+    fn awaits_refill(&self, peer: &PI) -> bool {
+        matches!(
+            self.asks.get(peer).map(|ask| ask.phase),
+            Some(Phase::Awaiting(InFlight {
+                origin: AskOrigin::Refill,
                 ..
             }))
         )
@@ -4062,6 +4080,168 @@ mod tests {
             high_neighbors(&io),
             vec![2],
             "no refill timer exists for the request: the expiry is the retry"
+        );
+    }
+
+    // A `Join` to a peer fails at the dial, so the `Join` owes a cleanup at its expiry, but the
+    // peer never sent anything: there is no connection to close. A shuffle then teaches the same
+    // peer, and the node asks it with High priority on a fresh dial. The expiry of the `Join` must
+    // not make that peer a held connection: the timer of the ask would close it and cancel the
+    // dial with its queued `Neighbor`.
+    #[test]
+    fn a_failed_join_dial_does_not_make_the_peer_a_held_connection() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestJoin(2), &mut io);
+        let (_, join) = join_timer(&io, 2);
+        a.handle(InEvent::DialFailed(2), &mut io);
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(
+            high_neighbors(&io),
+            vec![2],
+            "the shuffle teaches the peer 2 and the node asks it on a new dial"
+        );
+        io.clear();
+
+        expire(&mut a, join, &mut io);
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+        assert_eq!(
+            disconnects(&io, 2),
+            0,
+            "the peer sent nothing, so no connection of it is held: the timer of the ask must not cancel the dial that is still running"
+        );
+    }
+
+    // A High dial fails and the application then sends its own Low request to the same peer. The
+    // refill timer of the dead ask is still scheduled. The 20 s expiry of the application request
+    // must end its own request: with a long refill timeout the old timer is still there, and the
+    // slot would stay taken for ever.
+    #[test]
+    fn the_expiry_of_an_application_request_ends_it_while_an_old_refill_timer_exists() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        a.handle(InEvent::DialFailed(2), &mut io);
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        assert!(a.pending_neighbor_requests.contains(&2));
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(2)),
+            &mut io,
+        );
+
+        assert!(
+            !a.pending_neighbor_requests.contains(&2),
+            "the application request ran out: its slot is free, whatever the refill timer does"
+        );
+    }
+
+    // A request of the application ends early (a refusal), and its expiry is still scheduled. The
+    // application sends a new request to the same peer. The old expiry must not end the new
+    // request: only the last expiry of the peer does.
+    #[test]
+    fn an_older_application_expiry_does_not_end_a_newer_application_request() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![5]), &mut io);
+        recv(&mut a, 5, disconnect(true, false), &mut io);
+        a.handle(InEvent::RequestNeighbors(vec![5]), &mut io);
+        assert!(a.pending_neighbor_requests.contains(&5), "the new request");
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(5)),
+            &mut io,
+        );
+        assert!(
+            a.pending_neighbor_requests.contains(&5),
+            "the old expiry must not end the new request"
+        );
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(5)),
+            &mut io,
+        );
+        assert!(
+            !a.pending_neighbor_requests.contains(&5),
+            "the expiry of the new request ends it"
+        );
+    }
+
+    // The set of High asks keeps a peer until the timer of its ask ends. After a failed dial the
+    // application sends a Low request to that peer: the pending entry is the application's, and
+    // it is not a High ask in flight. A shuffle that teaches another peer must still get its High
+    // ask.
+    #[test]
+    fn a_stale_high_marker_does_not_turn_a_later_application_request_into_a_high_ask() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        a.handle(InEvent::DialFailed(2), &mut io);
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        io.clear();
+
+        recv(&mut a, 3, shuffle_of(3, &[4], 0), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![4],
+            "the Low request of the application is no High ask in flight"
+        );
+    }
+
+    #[test]
+    fn a_message_of_a_peer_with_a_later_application_request_is_cleaned_up_as_usual() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        a.handle(InEvent::DialFailed(2), &mut io);
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        io.clear();
+
+        recv(
+            &mut a,
+            2,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+
+        assert_eq!(
+            disconnects(&io, 2),
+            1,
+            "no High ask waits for this peer, so the cleanup after its message closes it as usual"
+        );
+    }
+
+    // The timer of a High ask ends the ask and keeps the dial (a slow dial must finish). The
+    // application then leaves the peer. The state has no pending request any more, but the IO layer
+    // still holds the dial and the queued `Neighbor`: the leave must drop them.
+    #[test]
+    fn a_leave_after_the_timer_of_an_ask_drops_the_dial_that_is_still_running() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+        assert_eq!(
+            disconnects(&io, 2),
+            0,
+            "the timer keeps a dial that never connected"
+        );
+        io.clear();
+
+        a.handle(InEvent::Leave(vec![2]), &mut io);
+
+        assert_eq!(
+            disconnects(&io, 2),
+            1,
+            "the queued `Neighbor` must not reach the peer that we left"
         );
     }
 
