@@ -3061,6 +3061,7 @@ mod tests {
     }
 
     // Control: a node that holds an active peer asks nobody when a shuffle teaches it a peer.
+    // This test sees the asks with high priority only; the next test sees every ask.
     #[test]
     fn a_node_with_an_active_peer_asks_nobody_when_a_shuffle_teaches_it_a_peer() {
         let mut a = with_active(0, &[9]);
@@ -3071,6 +3072,25 @@ mod tests {
         assert!(
             high_neighbors(&io).is_empty(),
             "the node has an active peer: no ask"
+        );
+    }
+
+    // The node with an active peer asks with low priority when it asks at all, so the test above
+    // cannot see a wrong ask. This one sees a `Neighbor` of any priority.
+    #[test]
+    fn a_node_with_an_active_peer_sends_no_neighbor_of_any_priority_when_a_shuffle_teaches_it_a_peer(
+    ) {
+        let mut a = with_active(0, &[9]);
+        let mut io = Io::new();
+
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+
+        assert!(
+            !sent(&io)
+                .iter()
+                .any(|(_, message)| matches!(message, Message::Neighbor(_))),
+            "the node has an active peer: no ask of any priority, got {:?}",
+            sent(&io)
         );
     }
 
