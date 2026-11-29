@@ -167,9 +167,6 @@ enum Phase {
     Idle,
     /// An answer is awaited. The peer is in [`State::pending_neighbor_requests`].
     Awaiting(InFlight),
-    /// The peer answered with a `Disconnect`. The refill timer of the ask is the retry, so no other
-    /// trigger asks the peer again before that timer ends.
-    Refused,
 }
 
 /// The request in flight to one peer, and the timers that are left of earlier requests. A request
@@ -178,6 +175,10 @@ enum Phase {
 #[derive(Debug, Default)]
 struct PeerAsk {
     phase: Phase,
+    /// The peer answered a refill ask with a `Disconnect` and a refill timer of the peer still
+    /// runs: that timer is the retry, so no other trigger asks the peer again before it ends. It
+    /// holds whatever the next ask of the peer is, so it is not a phase.
+    cooldown: bool,
     /// How many [`Timer::NeighborRequestExpired`] timers of the application are still to run.
     app_expiries: u32,
 }
@@ -700,12 +701,15 @@ where
         // The last expiry of the peer ends the request of the application, with an older refill
         // timer left or not. An older expiry does not end a newer request, and a request of the
         // refill or of the protocol is not the application's to end (see [`InFlight`]).
-        if self.spend_app_expiry(&peer) && self.app_expiry_ends(&peer) {
-            self.end_ask(&peer, false);
-        }
+        let last = self.spend_app_expiry(&peer);
+        let ended = last && self.app_expiry_ends(&peer) && self.end_ask(&peer, false).is_some();
         self.prune_ask(&peer);
         self.answered_neighbors.shift_remove(&peer);
-        self.refill_when_alone(io);
+        // The refill is for the slot that the ended ask held. An expiry that ended nothing (a leave
+        // or an answer ended the ask before) frees no slot.
+        if ended {
+            self.refill_when_alone(io);
+        }
     }
 
     /// We received a disconnect message.
@@ -759,9 +763,16 @@ where
     /// budget, and a lone node must not wait for that expiry (or for ever) to use it. A refill ask
     /// has its own [`Timer::PendingNeighborRequest`], and that timer is its retry: an ask at once
     /// after each refusal would loop at the speed of the network.
-    /// `refusal`: the peer answered with a `Disconnect` (see [`Phase::Refused`]).
+    /// `refusal`: the peer answered with a `Disconnect` (see [`PeerAsk::cooldown`]).
     fn end_pending_neighbor_request(&mut self, peer: &PI, refusal: bool) -> bool {
-        self.end_ask(peer, refusal) && !self.request_timers.contains_key(peer)
+        match self.end_ask(peer, refusal) {
+            None => false,
+            // The ask of a refill has its own timer, and that timer is its retry.
+            Some(Some(InFlight::Refill(_))) => false,
+            Some(Some(InFlight::Application | InFlight::Protocol)) => true,
+            // A test wrote the pending set: a timer of the peer is taken as watching it.
+            Some(None) => !self.request_timers.contains_key(peer),
+        }
     }
 
     /// Leave the given peers only. Other neighbors are kept and the active view is not refilled.
@@ -1012,7 +1023,7 @@ where
         // answer once and not answered, whichever of the two the first one found.
         // A `Neighbor` is the answer to a `Join` that we sent, if one waits.
         self.pending_joins.remove(&from);
-        let was_asked = self.end_ask(&from, false);
+        let was_asked = self.end_ask(&from, false).is_some();
         let was_answered = self.answered_neighbors.shift_remove(&from);
         let is_reply = was_asked || was_answered;
         // This refuses a `High` priority request on purpose, against the HyParView paper: after a
@@ -1221,20 +1232,28 @@ where
     }
 
     /// The request to `peer` stops waiting: an answer, a refusal, a close, an expiry or the last
-    /// refill timer. It returns whether a request was awaited. A hold ends with its request: a hold
+    /// refill timer. It returns `None` when nothing was awaited, and else the kind of the request
+    /// that ended (`None` inside when no record knew it). A hold ends with its request: a hold
     /// that outlived it would let a later ask of the same peer close a connection that the node
     /// never put off closing. `refusal`: the peer answered with a `Disconnect`; while a refill timer
-    /// of the peer runs, the phase is then [`Phase::Refused`], and the refill skips the peer.
-    fn end_ask(&mut self, peer: &PI, refusal: bool) -> bool {
-        let was_awaited = self.pending_neighbor_requests.remove(peer);
-        if was_awaited {
-            let refused = refusal && self.request_timers.contains_key(peer);
-            let ask = self.asks.entry(*peer).or_default();
-            ask.phase = if refused { Phase::Refused } else { Phase::Idle };
-            self.prune_ask(peer);
+    /// of the peer runs, the cooldown is set, and the refill skips the peer.
+    fn end_ask(&mut self, peer: &PI, refusal: bool) -> Option<Option<InFlight>> {
+        if !self.pending_neighbor_requests.remove(peer) {
+            self.check_ask(peer);
+            return None;
         }
+        let cooldown = refusal && self.request_timers.contains_key(peer);
+        let ask = self.asks.entry(*peer).or_default();
+        let ended = match ask.phase {
+            Phase::Awaiting(in_flight) => Some(in_flight),
+            // A test wrote the pending set without a record.
+            Phase::Idle => None,
+        };
+        ask.phase = Phase::Idle;
+        ask.cooldown |= cooldown;
+        self.prune_ask(peer);
         self.check_ask(peer);
-        was_awaited
+        Some(ended)
     }
 
     /// Whether a timer of the peer is left that can still end a request: a refill timer or an
@@ -1284,6 +1303,15 @@ where
     /// to end: it belongs to an older ask whose timer is left.
     fn refill_timer_ends(&self, peer: &PI) -> bool {
         !matches!(
+            self.asks.get(peer).map(|ask| ask.phase),
+            Some(Phase::Awaiting(InFlight::Application | InFlight::Protocol))
+        )
+    }
+
+    /// A request of the application or of the protocol waits for the answer of `peer`. A timer of
+    /// the peer is then not its retry: it belongs to an older refill ask.
+    fn awaits_non_refill(&self, peer: &PI) -> bool {
+        matches!(
             self.asks.get(peer).map(|ask| ask.phase),
             Some(Phase::Awaiting(InFlight::Application | InFlight::Protocol))
         )
@@ -1378,7 +1406,7 @@ where
         let untimed = self
             .pending_neighbor_requests
             .iter()
-            .filter(|peer| !self.request_timers.contains_key(*peer))
+            .filter(|peer| !self.request_timers.contains_key(*peer) || self.awaits_non_refill(peer))
             .count();
         let asked = untimed + self.request_timers.values().sum::<usize>();
         if self.counted_active_len() + asked >= self.config.active_view_capacity {
@@ -1398,7 +1426,7 @@ where
         skip_peers.extend(
             self.asks
                 .iter()
-                .filter(|(_, ask)| ask.phase == Phase::Refused)
+                .filter(|(_, ask)| ask.cooldown)
                 .map(|(peer, _)| peer),
         );
 
@@ -1441,16 +1469,14 @@ where
                     self.request_timers.remove(&peer);
                     // The retry that a refusal waited for is spent.
                     if let Some(ask) = self.asks.get_mut(&peer) {
-                        if ask.phase == Phase::Refused {
-                            ask.phase = Phase::Idle;
-                        }
+                        ask.cooldown = false;
                     }
                 }
                 last
             }
             None => true,
         };
-        if last_timer && self.refill_timer_ends(&peer) && self.end_ask(&peer, false) {
+        if last_timer && self.refill_timer_ends(&peer) && self.end_ask(&peer, false).is_some() {
             self.passive_view.remove(&peer);
             // Only a connection that we hold closes here: the disconnect after a message of the
             // peer waited for this answer (see `handle_message`). A peer that sent nothing is a
@@ -4327,6 +4353,102 @@ mod tests {
         );
         assert!(a.left.contains(&1));
         assert!(sent(&io).is_empty());
+    }
+
+    // The refill budget counts an application ask beside the retry timer of the same peer. A
+    // refill ask that ended early leaves its timer, and the application then asks the same peer:
+    // the peer holds 1 ask and 1 timer, 2 slots of the budget. Without the second the budget is 1
+    // low and a High refill can overshoot it.
+    #[test]
+    fn an_application_ask_counts_beside_the_retry_timer_of_the_same_peer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![11, 12, 13, 14]), &mut io);
+        a.request_timers.insert(11, 1);
+        a.passive_view.insert(3);
+        io.clear();
+
+        recv(
+            &mut a,
+            20,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "4 asks and 1 retry timer fill the 5 slots, got {:?}",
+            high_neighbors(&io)
+        );
+    }
+
+    // A High ask is refused, and the timer of the ask is the retry. The application then sends a
+    // Low ask to the same peer, and its expiry runs the refill. The cooldown of the refusal still
+    // holds: the same peer gets no second High ask before that timer ends.
+    #[test]
+    fn a_refusal_cooldown_survives_a_later_application_ask() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        assert_eq!(high_neighbors(&io), vec![2], "the first ask");
+        recv(&mut a, 2, disconnect(true, false), &mut io);
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(2)),
+            &mut io,
+        );
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the retry timer of the refusal still runs, got {:?}",
+            high_neighbors(&io)
+        );
+    }
+
+    // The expiry of an application ask refills a lone node only when it ended an ask. A leave ended
+    // the ask before: the old expiry ends nothing, and it must not ask a passive peer.
+    #[test]
+    fn an_application_expiry_that_ends_nothing_does_not_refill() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        a.handle(InEvent::Leave(vec![2]), &mut io);
+        a.passive_view.insert(3);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(2)),
+            &mut io,
+        );
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the expiry ended nothing: no refill, got {:?}",
+            high_neighbors(&io)
+        );
+    }
+
+    // An application ask to a peer is refused while an older refill timer of the same peer is left.
+    // The refusal ends an ask that no refill timer retries, so a lone node asks another peer at
+    // once, as for any other ask that no timer watches.
+    #[test]
+    fn the_refusal_of_an_application_ask_refills_although_an_old_refill_timer_is_left() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        a.request_timers.insert(2, 1);
+        a.passive_view.insert(3);
+        io.clear();
+
+        recv(&mut a, 2, disconnect(true, false), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![3],
+            "the refusal ended an ask that no timer retries: the node asks another peer"
+        );
     }
 
     // A refused ask ends the hold on the connection of its peer. The timer of that ask is the
