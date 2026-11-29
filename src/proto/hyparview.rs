@@ -137,11 +137,25 @@ enum AskPriority {
     },
 }
 
-/// A request that waits for an answer.
+/// A request that waits for an answer, by who made it. The kind decides the priority that it can
+/// have and what ends it, so a combination that cannot happen (an application request with high
+/// priority, a hold on a request of the protocol) cannot be built.
+///
+/// - `Application`: low priority only. `handle_request_neighbors` begins it. The answer, a refusal,
+///   a closed connection or failed dial, a leave, a `Join` of the peer, or the last 20 s expiry of
+///   the peer ([`Timer::NeighborRequestExpired`]) ends it.
+/// - `Protocol`: the high ask of a `ForwardJoin` (`on_forward_join`) and the `Neighbor` that adopts a
+///   peer (`add_active`). It has no timer: the answer, a refusal, a closed connection or failed
+///   dial, a leave or a `Join` of the peer ends it. A peer that connects and never answers keeps
+///   it, as in main.
+/// - `Refill`: low priority, or high priority with a hold. `refill_active_from_passive` begins it.
+///   The enders of the others end it, and so does the last [`Timer::PendingNeighborRequest`] of the
+///   peer: that timer is its retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InFlight {
-    origin: AskOrigin,
-    priority: AskPriority,
+enum InFlight {
+    Application,
+    Protocol,
+    Refill(AskPriority),
 }
 
 /// What the node waits for from a peer.
@@ -683,12 +697,10 @@ where
     /// peer does not refill: the application decides when to ask again.
     fn handle_neighbor_request_expired(&mut self, peer: PI, io: &mut impl IO<PI>) {
         // The expiry of a request of the application is not cancelled when the request ends early.
-        // A refill ask to the same peer can be in flight when it runs, and that ask holds a refill
-        // timer: the pending entry is the ask's, and its own timer ends it.
         // The last expiry of the peer ends the request of the application, with an older refill
-        // timer left or not. An older expiry does not end a newer request. The ask of a refill is
-        // the one that its own timer ends.
-        if self.spend_app_expiry(&peer) && !self.awaits_refill(&peer) {
+        // timer left or not. An older expiry does not end a newer request, and a request of the
+        // refill or of the protocol is not the application's to end (see [`InFlight`]).
+        if self.spend_app_expiry(&peer) && self.app_expiry_ends(&peer) {
             self.end_ask(&peer, false);
         }
         self.prune_ask(&peer);
@@ -769,9 +781,12 @@ where
                 self.send_disconnect(peer, false, true, io);
             } else {
                 // The IO layer can still hold a `Join` or a `Neighbor` request for a dial, or the
-                // connection that a High ask waited on. The state may have forgotten the request
-                // already (the refill timer ends it and keeps the dial), so no pending entry is
-                // needed: a leave drops the in-flight work of every peer that is not active. A
+                // connection that a High ask waited on. The record cannot tell whether a dial still
+                // runs: the refill timer ends the request and keeps the dial on purpose. So a leave
+                // drops the in-flight work of every peer that is not active. The event is cheap: the
+                // state level (`state.rs`) turns it into nothing for a peer that no topic uses, into
+                // a `DisconnectPeerTopic` for a peer that another topic uses, and into a
+                // `DisconnectPeer` that drops the dial and its queue otherwise. A
                 // message that goes out after the leave would link the other side to us again.
                 // Only this topic drops it: the state level makes this a `DisconnectPeerTopic`
                 // while another topic uses the peer.
@@ -1191,12 +1206,16 @@ where
         if !self.pending_neighbor_requests.insert(peer) {
             return false;
         }
-        let priority = if high {
-            AskPriority::High { held: false }
-        } else {
-            AskPriority::Low
+        let in_flight = match origin {
+            AskOrigin::Application => {
+                debug_assert!(!high, "a request of the application has low priority");
+                InFlight::Application
+            }
+            AskOrigin::Protocol => InFlight::Protocol,
+            AskOrigin::Refill if high => InFlight::Refill(AskPriority::High { held: false }),
+            AskOrigin::Refill => InFlight::Refill(AskPriority::Low),
         };
-        self.asks.entry(peer).or_default().phase = Phase::Awaiting(InFlight { origin, priority });
+        self.asks.entry(peer).or_default().phase = Phase::Awaiting(in_flight);
         self.check_ask(&peer);
         true
     }
@@ -1250,25 +1269,23 @@ where
         }
     }
 
-    /// The request that waits for `peer` was made by the application.
-    fn awaits_application(&self, peer: &PI) -> bool {
-        matches!(
+    /// The last expiry of the application for `peer` may end the awaited request when the
+    /// application made it, or when no record says otherwise (a test can write the pending set
+    /// directly). A request of the refill or of the protocol is not its to end.
+    fn app_expiry_ends(&self, peer: &PI) -> bool {
+        !matches!(
             self.asks.get(peer).map(|ask| ask.phase),
-            Some(Phase::Awaiting(InFlight {
-                origin: AskOrigin::Application,
-                ..
-            }))
+            Some(Phase::Awaiting(InFlight::Protocol | InFlight::Refill(_)))
         )
     }
 
-    /// A request of the refill waits for the answer of `peer`.
-    fn awaits_refill(&self, peer: &PI) -> bool {
-        matches!(
+    /// The last refill timer of `peer` may end the awaited request when the refill made it, or
+    /// when no record says otherwise. A request of the application or of the protocol is not its
+    /// to end: it belongs to an older ask whose timer is left.
+    fn refill_timer_ends(&self, peer: &PI) -> bool {
+        !matches!(
             self.asks.get(peer).map(|ask| ask.phase),
-            Some(Phase::Awaiting(InFlight {
-                origin: AskOrigin::Refill,
-                ..
-            }))
+            Some(Phase::Awaiting(InFlight::Application | InFlight::Protocol))
         )
     }
 
@@ -1276,10 +1293,7 @@ where
     fn awaits_high_answer(&self, peer: &PI) -> bool {
         matches!(
             self.asks.get(peer).map(|ask| ask.phase),
-            Some(Phase::Awaiting(InFlight {
-                origin: AskOrigin::Refill,
-                priority: AskPriority::High { .. },
-            }))
+            Some(Phase::Awaiting(InFlight::Refill(AskPriority::High { .. })))
         )
     }
 
@@ -1287,10 +1301,9 @@ where
     fn is_held(&self, peer: &PI) -> bool {
         matches!(
             self.asks.get(peer).map(|ask| ask.phase),
-            Some(Phase::Awaiting(InFlight {
-                priority: AskPriority::High { held: true },
-                ..
-            }))
+            Some(Phase::Awaiting(InFlight::Refill(AskPriority::High {
+                held: true
+            })))
         )
     }
 
@@ -1298,11 +1311,7 @@ where
     /// waits for it comes on that connection.
     fn hold(&mut self, peer: &PI) {
         if let Some(PeerAsk {
-            phase:
-                Phase::Awaiting(InFlight {
-                    priority: AskPriority::High { held },
-                    ..
-                }),
+            phase: Phase::Awaiting(InFlight::Refill(AskPriority::High { held })),
             ..
         }) = self.asks.get_mut(peer)
         {
@@ -1441,7 +1450,7 @@ where
             }
             None => true,
         };
-        if last_timer && !self.awaits_application(&peer) && self.end_ask(&peer, false) {
+        if last_timer && self.refill_timer_ends(&peer) && self.end_ask(&peer, false) {
             self.passive_view.remove(&peer);
             // Only a connection that we hold closes here: the disconnect after a message of the
             // peer waited for this answer (see `handle_message`). A peer that sent nothing is a
@@ -4243,6 +4252,81 @@ mod tests {
             1,
             "the queued `Neighbor` must not reach the peer that we left"
         );
+    }
+
+    // A request of the application ends early (a refusal), and its expiry is still scheduled. A
+    // `ForwardJoin` then makes the node ask the same peer. The old expiry of the application must
+    // not end that ask: it is not a request of the application.
+    #[test]
+    fn an_application_expiry_does_not_end_the_ask_of_a_forward_join() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![5]), &mut io);
+        recv(&mut a, 5, disconnect(true, false), &mut io);
+        recv(&mut a, 1, forward_join(5, 0), &mut io);
+        assert!(
+            a.pending_neighbor_requests.contains(&5),
+            "the ForwardJoin makes the node ask the joiner"
+        );
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::NeighborRequestExpired(5)),
+            &mut io,
+        );
+
+        assert!(
+            a.pending_neighbor_requests.contains(&5),
+            "the old expiry of the application must not end the ask of the ForwardJoin"
+        );
+    }
+
+    // A refill ask fails at the dial, and its timer stays. A `ForwardJoin` then makes the node ask
+    // the same peer. The old refill timer must not end that ask: it belongs to the ask before.
+    #[test]
+    fn the_timer_of_an_old_refill_ask_does_not_end_the_ask_of_a_forward_join() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        recv(&mut a, 1, shuffle_of(1, &[2], 0), &mut io);
+        a.handle(InEvent::DialFailed(2), &mut io);
+        recv(&mut a, 1, forward_join(2, 0), &mut io);
+        assert!(
+            a.pending_neighbor_requests.contains(&2),
+            "the ForwardJoin makes the node ask the joiner"
+        );
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(2)),
+            &mut io,
+        );
+
+        assert!(
+            a.pending_neighbor_requests.contains(&2),
+            "the old refill timer must not end the ask of the ForwardJoin"
+        );
+    }
+
+    // A leave of a peer with nothing in flight (no pending request, no timer, no `Join`) still
+    // emits the `DisconnectPeer` of the leave: the record cannot know about a dial that the refill
+    // timer kept on purpose. The event is idempotent, because the state level drops it for a peer
+    // that no topic uses (`state.rs`) and the network level ignores a peer with no dial and no
+    // queue (`forget_peer` in `net.rs`). This test pins the rule.
+    #[test]
+    fn a_leave_of_a_peer_with_nothing_in_flight_emits_one_idempotent_disconnect() {
+        let mut a = state(0);
+        a.passive_view.insert(1);
+        let mut io = Io::new();
+
+        a.handle(InEvent::Leave(vec![1]), &mut io);
+
+        assert_eq!(
+            disconnects(&io, 1),
+            1,
+            "the leave drops the in-flight work of a peer that is not active, whatever it is"
+        );
+        assert!(a.left.contains(&1));
+        assert!(sent(&io).is_empty());
     }
 
     // A refused ask ends the hold on the connection of its peer. The timer of that ask is the
