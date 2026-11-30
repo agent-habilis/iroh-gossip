@@ -1057,6 +1057,13 @@ where
             // answer (and not answered again).
             self.end_ask(&from, false);
             self.remember_answer(from, io);
+        } else if was_asked {
+            // The answer ended our ask and freed its slot of the refill budget. An uncounted peer
+            // takes no slot of the view, so the node can still be alone, and a passive peer that it
+            // learned while the ask was pending was not asked. Nothing else asks it then: the
+            // expiry of an application ask finds no ask to end. A counted answer ends the loneliness
+            // and `refill_when_alone` does nothing.
+            self.refill_when_alone(io);
         }
     }
 
@@ -4488,6 +4495,100 @@ mod tests {
             high_neighbors(&io),
             vec![2],
             "the refused ask was not a refill ask: no cooldown, the peer is a candidate again"
+        );
+    }
+
+    // The answer of an uncounted peer to an ask of the application takes no slot of the active view,
+    // so the node still has no counted neighbor. The ask held a slot of the refill budget while it
+    // was pending: a passive peer that the node learned meanwhile was not asked. The answer ends the
+    // ask and frees that slot, and a lone node uses it at once. Nothing else asks then: the expiry
+    // of the application finds no ask to end.
+    #[test]
+    fn the_answer_of_an_uncounted_peer_frees_the_budget_for_a_lone_node() {
+        let mut a = state(0);
+        a.config.active_view_capacity = 1;
+        a.uncounted.insert(1);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![1]), &mut io);
+        a.passive_view.insert(2);
+        recv(
+            &mut a,
+            20,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the pending ask of the application fills the budget, got {:?}",
+            high_neighbors(&io)
+        );
+        io.clear();
+
+        recv(&mut a, 1, neighbor(Priority::Low), &mut io);
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![2],
+            "the answer freed the slot and the node has no counted neighbor: it asks the passive peer"
+        );
+    }
+
+    // The same refill must not run for an answer that gives the node a counted neighbor: a High ask
+    // makes a full peer drop a link.
+    #[test]
+    fn the_answer_of_a_counted_peer_starts_no_second_high_ask() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.passive_view.insert(1);
+        a.passive_view.insert(2);
+        recv(
+            &mut a,
+            20,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+        let asked = high_neighbors(&io);
+        assert_eq!(asked.len(), 1, "one High ask in flight, got {asked:?}");
+        io.clear();
+
+        recv(&mut a, asked[0], neighbor(Priority::High), &mut io);
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the answer gave the node a counted neighbor, got {:?}",
+            high_neighbors(&io)
+        );
+    }
+
+    // A lone node has a High refill ask in flight to P, and learns Q meanwhile (no second ask goes
+    // out). The application then leaves P. The leave ends the ask of P and does not refill, and the
+    // old refill timer of P is the retry of the lone node: it asks Q. Without it the node would
+    // wait with Q in its passive view for the next shuffle. Pins the retry (it is not a retry of P).
+    #[test]
+    fn the_refill_timer_of_a_peer_that_left_still_asks_the_next_passive_peer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.passive_view.insert(1);
+        recv(
+            &mut a,
+            20,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+        assert_eq!(high_neighbors(&io), vec![1], "the refill ask to P");
+        a.passive_view.insert(2);
+        a.handle(InEvent::Leave(vec![1]), &mut io);
+        io.clear();
+
+        a.handle(
+            InEvent::TimerExpired(Timer::PendingNeighborRequest(1)),
+            &mut io,
+        );
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![2],
+            "the timer is the retry of the lone node: it asks Q, never P"
         );
     }
 
