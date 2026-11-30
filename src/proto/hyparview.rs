@@ -714,7 +714,14 @@ where
 
     /// We received a disconnect message.
     fn on_disconnect(&mut self, peer: PI, details: Disconnect, io: &mut impl IO<PI>) {
+        // A refusal ends the ask, and whoever ends a held ask owes the close of the connection that
+        // the hold kept (the timer, a leave and the hand-over of a `Join` close it too). The
+        // refusing peer normally closes its side as well; this does not rely on it.
+        let held = self.is_held(&peer);
         let ended_unwatched = self.end_pending_neighbor_request(&peer, true);
+        if held && !self.active_view.contains(&peer) {
+            io.push(OutEvent::DisconnectPeer(peer));
+        }
         self.answered_neighbors.shift_remove(&peer);
         self.pending_joins.remove(&peer);
         let is_alive = details.alive && !details.left;
@@ -4513,6 +4520,37 @@ mod tests {
             &mut io,
         );
         assert_eq!(disconnects(&io, 1), 0, "the peer is active: its link stays");
+    }
+
+    // A lone node holds the connection of its shuffle sender while its High ask waits for the
+    // answer. The sender refuses with a `Disconnect`. The refusal ends the ask, and whoever ends a
+    // held ask owes the close of the connection: the timer closes it, a leave closes it, and so
+    // does a refusal. Nothing else closes it.
+    #[test]
+    fn the_refusal_of_a_held_peer_releases_its_connection() {
+        let (mut a, mut io) = a_lone_node_that_holds_the_connection_of_its_shuffle_sender();
+
+        recv(&mut a, 1, disconnect(true, false), &mut io);
+
+        assert_eq!(
+            disconnects(&io, 1),
+            1,
+            "the refusal ended the held ask: the connection that the hold kept is released"
+        );
+        io.clear();
+
+        recv(
+            &mut a,
+            3,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+
+        assert!(
+            high_neighbors(&io).is_empty(),
+            "the cooldown of the refusal still holds after the release, got {:?}",
+            high_neighbors(&io)
+        );
     }
 
     #[test]
