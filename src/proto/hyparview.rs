@@ -1242,20 +1242,25 @@ where
     /// refill timer. It returns `None` when nothing was awaited, and else the kind of the request
     /// that ended (`None` inside when no record knew it). A hold ends with its request: a hold
     /// that outlived it would let a later ask of the same peer close a connection that the node
-    /// never put off closing. `refusal`: the peer answered with a `Disconnect`; while a refill timer
-    /// of the peer runs, the cooldown is set, and the refill skips the peer.
+    /// never put off closing. `refusal`: the peer answered with a `Disconnect`; when the refused
+    /// ask is a refill ask (or no record knows it) and a refill timer of the peer runs, the cooldown
+    /// is set, and the refill skips the peer.
     fn end_ask(&mut self, peer: &PI, refusal: bool) -> Option<Option<InFlight>> {
         if !self.pending_neighbor_requests.remove(peer) {
             self.check_ask(peer);
             return None;
         }
-        let cooldown = refusal && self.request_timers.contains_key(peer);
         let ask = self.asks.entry(*peer).or_default();
         let ended = match ask.phase {
             Phase::Awaiting(in_flight) => Some(in_flight),
             // A test wrote the pending set without a record.
             Phase::Idle => None,
         };
+        // The timer is the retry of a refill ask only: the refusal of another kind of ask is not
+        // retried by the timer that an earlier refill ask left.
+        let cooldown = refusal
+            && !matches!(ended, Some(InFlight::Application | InFlight::Protocol))
+            && self.request_timers.contains_key(peer);
         ask.phase = Phase::Idle;
         ask.cooldown |= cooldown;
         self.prune_ask(peer);
@@ -4455,6 +4460,34 @@ mod tests {
             high_neighbors(&io),
             vec![3],
             "the refusal ended an ask that no timer retries: the node asks another peer"
+        );
+    }
+
+    // An application ask is refused while an older refill timer of the same peer is left (the
+    // refill ask ended early, for example with a failed dial). The cooldown is the retry of a
+    // refused refill ask. The refusal of an application ask starts none: the timer is not its
+    // retry, and the peer, which a later shuffle teaches again, is a candidate of the refill.
+    #[test]
+    fn the_refusal_of_an_application_ask_starts_no_cooldown_beside_an_old_refill_timer() {
+        let mut a = state(0);
+        let mut io = Io::new();
+        a.handle(InEvent::RequestNeighbors(vec![2]), &mut io);
+        a.request_timers.insert(2, 1);
+        a.passive_view.insert(2);
+        recv(&mut a, 2, disconnect(true, false), &mut io);
+        io.clear();
+
+        recv(
+            &mut a,
+            20,
+            Message::ShuffleReply(ShuffleReply::empty()),
+            &mut io,
+        );
+
+        assert_eq!(
+            high_neighbors(&io),
+            vec![2],
+            "the refused ask was not a refill ask: no cooldown, the peer is a candidate again"
         );
     }
 
