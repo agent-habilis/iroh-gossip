@@ -1,7 +1,9 @@
 [advisories]
 yanked = "deny"
 ignore = [
-    "RUSTSEC-2024-0436", # unmaintained: paste, pulled in transitively
+    # Unmaintained, with no fixed version and no known vulnerability.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: via wmi (Windows), netwatch and iroh" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: via humantime-serde, a test-utils and dev dependency of this crate" },
 ]
 
 [bans]
