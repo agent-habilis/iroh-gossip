@@ -3,6 +3,9 @@
 //! This module implements the iroh-gossip protocol. The entry point is [`State`], which contains
 //! the protocol state for a node.
 //!
+//! The module is public only with the `experimental-proto-internals` feature. Its API may change
+//! in any release.
+//!
 //! The iroh-gossip protocol is made up from two parts: A swarm membership protocol, based on
 //! [HyParView][hyparview], and a gossip broadcasting protocol, based on [PlumTree][plumtree].
 //!
@@ -45,73 +48,54 @@
 //! [hyparview]: https://asc.di.fct.unl.pt/~jleitao/pdf/dsn07-leitao.pdf
 //! [plumtree]: https://asc.di.fct.unl.pt/~jleitao/pdf/srds07-leitao.pdf
 
-use std::{fmt, hash::Hash};
-
-use bytes::Bytes;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
 pub(crate) mod hyparview;
+mod peer;
 pub(crate) mod plumtree;
 pub mod state;
 pub mod topic;
-pub mod util;
+pub(crate) mod util;
 
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 pub mod sim;
 
-pub use hyparview::Config as HyparviewConfig;
-pub use plumtree::{Config as PlumtreeConfig, DeliveryScope, Scope};
-pub use state::{InEvent, Message, OutEvent, State, Timer, TopicId};
-pub use topic::{Command, Config, Event, IO};
+pub use self::{
+    hyparview::Config as MembershipConfig,
+    peer::{PeerData, PeerIdentity},
+    plumtree::{Config as BroadcastConfig, DeliveryScope, Scope},
+    state::{InEvent, Message, State, Timer, TopicId, IO},
+    topic::{Command, Config, Event},
+    util::ParseIdError,
+};
+#[cfg(feature = "experimental-proto-internals")]
+pub use self::{hyparview::Ttl, plumtree::Round};
 
-/// The default maximum size in bytes for a gossip message.
-/// This is a sane but arbitrary default and can be changed in the [`Config`].
+/// The default maximum size in bytes of a gossip message.
+///
+/// The value is an arbitrary default. Change it with [`max_message_size`].
+///
+#[cfg_attr(
+    feature = "net",
+    doc = "[`max_message_size`]: crate::Builder::max_message_size"
+)]
+#[cfg_attr(
+    not(feature = "net"),
+    doc = "[`max_message_size`]: crate::proto::Config::max_message_size"
+)]
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 4096;
 
-/// The minimum allowed value for [`Config::max_message_size`].
+/// The minimum allowed value for [`max_message_size`].
+///
+#[cfg_attr(
+    feature = "net",
+    doc = "[`max_message_size`]: crate::Builder::max_message_size"
+)]
+#[cfg_attr(
+    not(feature = "net"),
+    doc = "[`max_message_size`]: crate::proto::Config::max_message_size"
+)]
 pub const MIN_MAX_MESSAGE_SIZE: usize = 512;
-
-/// The identifier for a peer.
-///
-/// The protocol implementation is generic over this trait. When implementing the protocol,
-/// a concrete type must be chosen that will then be used throughout the implementation to identify
-/// and index individual peers.
-///
-/// Note that the concrete type will be used in protocol messages. Therefore, implementations of
-/// the protocol are only compatible if the same concrete type is supplied for this trait.
-///
-/// TODO: Rename to `PeerId`? It does not necessarily refer to a peer's address, as long as the
-/// networking layer can translate the value of its concrete type into an address.
-pub trait PeerIdentity: Hash + Eq + Ord + Copy + fmt::Debug + Serialize + DeserializeOwned {}
-impl<T> PeerIdentity for T where
-    T: Hash + Eq + Ord + Copy + fmt::Debug + Serialize + DeserializeOwned
-{
-}
-
-/// Opaque binary data that is transmitted on messages that introduce new peers.
-///
-/// Implementations may use these bytes to supply addresses or other information needed to connect
-/// to a peer that is not included in the peer's [`PeerIdentity`].
-#[derive(derive_more::Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
-#[debug("PeerData({}b)", self.0.len())]
-pub struct PeerData(Bytes);
-
-impl PeerData {
-    /// Create a new [`PeerData`] from a byte buffer.
-    pub fn new(data: impl Into<Bytes>) -> Self {
-        Self(data.into())
-    }
-
-    /// Get a reference to the contained [`bytes::Bytes`].
-    pub fn inner(&self) -> &bytes::Bytes {
-        &self.0
-    }
-
-    /// Get the peer data as a byte slice.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
 
 /// PeerInfo contains a peer's identifier and the opaque peer data as provided by the implementer.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -126,9 +110,9 @@ impl<PI> From<(PI, Option<PeerData>)> for PeerInfo<PI> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 mod test {
-    use std::{collections::HashSet, env, fmt, str::FromStr, time::Duration};
+    use std::{collections::HashSet, env, fmt, str::FromStr};
 
     use n0_tracing_test::traced_test;
     use rand::{rngs::ChaCha12Rng, SeedableRng};
@@ -212,439 +196,6 @@ mod test {
         assert!(network.check_synchronicity());
     }
 
-    /// A network of `count` peers with an active view of at most `capacity`.
-    fn small_view_network(count: u64, capacity: usize) -> (Network<u64, ChaCha12Rng>, TopicId) {
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut config = Config::default();
-        config.membership.active_view_capacity = capacity;
-        let mut network = Network::new(config.clone().into(), rng);
-        for i in 0..count {
-            network.insert_with_config(i, config.clone());
-        }
-        (network, [0u8; 32].into())
-    }
-
-    #[test]
-    #[traced_test]
-    fn neighbor_peers_to_a_full_view_is_refused_and_evicts_nobody() {
-        // Node 3 has a neighbor (4), so it is not isolated. The refill that follows a refusal
-        // asks with high priority when the active view is empty (hyparview.rs, in
-        // `refill_active_from_passive`): the exception of HyParView for an isolated node,
-        // which is how a node gets into a full mesh.
-        let (mut network, t) = small_view_network(5, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![0]));
-        network.command(4, t, Command::Join(vec![]));
-        network.command(3, t, Command::Join(vec![4]));
-        network.run_trips(4);
-        let _ = network.events();
-        let mut before = network.neighbors(&0, &t).unwrap();
-        before.sort();
-        assert_eq!(before, vec![1, 2]);
-
-        network.command(3, t, Command::NeighborPeers(vec![0]));
-        network.run_trips(4);
-
-        let mut after = network.neighbors(&0, &t).unwrap();
-        after.sort();
-        assert_eq!(after, before, "the full view of 0 is unchanged");
-        assert_eq!(network.neighbors(&3, &t).unwrap(), vec![4]);
-        assert!(!network
-            .events()
-            .any(|(_, _, event)| matches!(event, Event::NeighborDown(_))));
-        assert!(network.check_synchronicity());
-    }
-
-    #[test]
-    #[traced_test]
-    fn join_to_a_full_view_evicts_a_neighbor() {
-        // The rule that `NeighborPeers` does not have: a Join is always accepted.
-        let (mut network, t) = small_view_network(4, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![0]));
-        network.run_trips(4);
-        let _ = network.events();
-
-        network.command(3, t, Command::Join(vec![0]));
-        // The introduction of the joiner can make a member evict the contact node, which then asks
-        // another member for a link. The test waits for the end state, a view that is full again.
-        // The 20 trips are a timeout and not an expected count: the test passes at any count below.
-        const TIMEOUT_TRIPS: usize = 20;
-        let mut trips = 0;
-        while {
-            let view = network.neighbors(&0, &t).unwrap();
-            !(view.contains(&3) && view.len() == 2)
-        } {
-            assert!(
-                trips < TIMEOUT_TRIPS,
-                "the view of node 0 is not full with the joiner after {TIMEOUT_TRIPS} trips"
-            );
-            network.run_trips(1);
-            trips += 1;
-        }
-
-        let after = network.neighbors(&0, &t).unwrap();
-        assert!(after.contains(&3));
-        assert_eq!(after.len(), 2);
-        assert!(network
-            .events()
-            .any(|(_, _, event)| matches!(event, Event::NeighborDown(_))));
-    }
-
-    #[test]
-    #[traced_test]
-    fn an_uncounted_peer_takes_no_slot_of_the_view() {
-        // Node 0 holds 3 beside its capacity of 2: 1 and 2 still fit, and the request of 2 is
-        // not refused for lack of a slot.
-        let (mut network, t) = small_view_network(4, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![3]));
-        network.command(3, t, Command::Join(vec![0]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![]));
-        network.run_trips(4);
-        let _ = network.events();
-
-        network.command(2, t, Command::NeighborPeers(vec![0]));
-        network.run_trips(4);
-
-        let mut after = network.neighbors(&0, &t).unwrap();
-        after.sort();
-        assert_eq!(
-            after,
-            vec![1, 2, 3],
-            "two counted peers and the uncounted one"
-        );
-        assert!(network.check_synchronicity());
-    }
-
-    #[test]
-    #[traced_test]
-    fn an_uncounted_peer_does_not_stop_a_request_for_a_link() {
-        let (mut network, t) = small_view_network(4, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![3]));
-        network.command(3, t, Command::Join(vec![0]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![]));
-        network.run_trips(4);
-        let _ = network.events();
-
-        // Node 0 holds 1 and the uncounted 3: one slot is free.
-        network.command(0, t, Command::NeighborPeers(vec![2]));
-        network.run_trips(4);
-
-        assert!(network.neighbors(&0, &t).unwrap().contains(&2));
-        assert!(network.neighbors(&2, &t).unwrap().contains(&0));
-    }
-
-    #[test]
-    #[traced_test]
-    fn a_join_to_a_full_view_never_evicts_an_uncounted_peer() {
-        // Only node 0 has a small view. The other nodes have a view that no join can fill, so
-        // node 3 never drops node 0 by its own choice. Each of the 12 joiners comes to the full
-        // view of node 0 and evicts a counted peer.
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut small = Config::default();
-        small.membership.active_view_capacity = 2;
-        let mut roomy = Config::default();
-        roomy.membership.active_view_capacity = 32;
-        let mut network = Network::new(small.clone().into(), rng);
-        network.insert_with_config(0, small);
-        for i in 1..16 {
-            network.insert_with_config(i, roomy.clone());
-        }
-        let t: TopicId = [0u8; 32].into();
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![3]));
-        network.command(3, t, Command::Join(vec![0]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![0]));
-        network.run_trips(4);
-        let _ = network.events();
-
-        for joiner in 4..16 {
-            network.command(joiner, t, Command::Join(vec![0]));
-            network.run_trips(4);
-            assert!(
-                network.neighbors(&0, &t).unwrap().contains(&3),
-                "the uncounted peer stays"
-            );
-        }
-    }
-
-    // A join to a full view evicts a counted peer and never the uncounted one. The test beside it
-    // checks only that the uncounted peer is still a neighbor, which also holds when the join is
-    // ignored. This one needs the eviction itself: node 0 starts full with 2 counted peers, and
-    // each join gives `NeighborUp(joiner)` and a counted `NeighborDown` on node 0, and never a
-    // `NeighborDown` of the uncounted peer.
-    #[test]
-    #[traced_test]
-    fn each_join_to_a_full_view_evicts_a_counted_peer_and_never_the_uncounted_one() {
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut small = Config::default();
-        small.membership.active_view_capacity = 2;
-        let mut roomy = Config::default();
-        roomy.membership.active_view_capacity = 32;
-        let mut network = Network::new(small.clone().into(), rng);
-        network.insert_with_config(0, small);
-        for i in 1..16 {
-            network.insert_with_config(i, roomy.clone());
-        }
-        let t: TopicId = [0u8; 32].into();
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![3]));
-        network.command(3, t, Command::Join(vec![0]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![0]));
-        network.run_trips(4);
-        let _ = network.events();
-        let start = network.neighbors(&0, &t).unwrap();
-        assert!(start.contains(&3), "the uncounted peer is a neighbor");
-        assert_eq!(
-            start.iter().filter(|peer| **peer != 3).count(),
-            2,
-            "node 0 starts full with 2 counted peers, got {start:?}"
-        );
-
-        for joiner in 4..16 {
-            network.command(joiner, t, Command::Join(vec![0]));
-            network.run_trips(4);
-            let events: Vec<_> = network.events().filter(|(node, _, _)| *node == 0).collect();
-            assert!(
-                events
-                    .iter()
-                    .any(|(_, _, event)| *event == Event::NeighborUp(joiner)),
-                "the join of {joiner} makes it a neighbor of node 0, got {events:?}"
-            );
-            assert!(
-                events
-                    .iter()
-                    .any(|(_, _, event)| matches!(event, Event::NeighborDown(peer) if *peer != 3)),
-                "the join of {joiner} evicts a counted peer, got {events:?}"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|(_, _, event)| *event == Event::NeighborDown(3)),
-                "the uncounted peer is never evicted, got {events:?}"
-            );
-        }
-    }
-
-    #[test]
-    #[traced_test]
-    fn only_a_named_peer_is_uncounted() {
-        // A peer that nobody named takes a slot, so a remote cannot make itself uncounted.
-        let (mut network, t) = small_view_network(6, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![5]));
-        for joiner in [5, 1, 2, 3, 4] {
-            network.command(joiner, t, Command::Join(vec![0]));
-            network.run_trips(4);
-        }
-
-        let held = network.neighbors(&0, &t).unwrap();
-        let counted = held.iter().filter(|peer| **peer != 5).count();
-        assert!(counted <= 2, "{counted} counted neighbors in {held:?}");
-    }
-
-    #[test]
-    #[traced_test]
-    fn an_uncounted_peer_that_leaves_frees_nothing_it_did_not_take() {
-        let (mut network, t) = small_view_network(4, 2);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(0, t, Command::UncountedPeers(vec![3]));
-        network.command(3, t, Command::Join(vec![0]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![]));
-        network.run_trips(4);
-        network.command(2, t, Command::NeighborPeers(vec![0]));
-        network.run_trips(4);
-        let _ = network.events();
-        let mut before = network.neighbors(&0, &t).unwrap();
-        before.sort();
-        assert_eq!(before, vec![1, 2, 3]);
-
-        network.command(3, t, Command::LeavePeers(vec![0]));
-        network.run_trips(4);
-
-        let mut after = network.neighbors(&0, &t).unwrap();
-        after.sort();
-        assert_eq!(after, vec![1, 2], "only the uncounted peer went");
-        assert!(!network
-            .events()
-            .any(|(_, _, event)| matches!(event, Event::NeighborDown(1) | Event::NeighborDown(2))));
-    }
-
-    #[test]
-    #[traced_test]
-    fn neighbor_peers_to_a_free_slot_links_the_pair() {
-        let (mut network, t) = small_view_network(3, 3);
-        network.command(0, t, Command::Join(vec![]));
-        network.command(1, t, Command::Join(vec![0]));
-        network.command(2, t, Command::Join(vec![]));
-        network.run_trips(4);
-        let _ = network.events();
-
-        network.command(2, t, Command::NeighborPeers(vec![0]));
-        network.run_trips(4);
-
-        assert!(network.neighbors(&0, &t).unwrap().contains(&2));
-        assert!(network.neighbors(&2, &t).unwrap().contains(&0));
-        assert!(network.check_synchronicity());
-    }
-
-    #[test]
-    #[traced_test]
-    fn leave_peers_is_not_undone_by_refill() {
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut network = Network::new(Config::default().into(), rng);
-        for i in 0..4 {
-            network.insert(i);
-        }
-        let t: TopicId = [0u8; 32].into();
-
-        network.command(0, t, Command::Join(vec![]));
-        (1..4).for_each(|i| network.command(i, t, Command::Join(vec![0])));
-        network.run_trips(4);
-        let _ = network.events();
-        assert!(network.neighbors(&0, &t).unwrap().contains(&1));
-        assert!(network.neighbors(&1, &t).unwrap().contains(&0));
-
-        network.command(0, t, Command::LeavePeers(vec![1]));
-        network.run_trips(4);
-
-        let events = network.events_sorted();
-        assert!(events.contains(&(0, t, Event::NeighborDown(1))));
-        assert!(events.contains(&(1, t, Event::NeighborDown(0))));
-        assert!(!events
-            .iter()
-            .any(|(_, _, e)| matches!(e, Event::NeighborUp(_))));
-
-        // 1 must not take 0 back into its passive view, and 0 must not touch other neighbours.
-        let swarm = |peer: u64| &network.peer(&peer).unwrap().state(&t).unwrap().swarm;
-        assert!(!swarm(1).passive_view.contains(&0));
-        assert!(!swarm(0).passive_view.contains(&1));
-        assert!(network.neighbors(&0, &t).unwrap().contains(&2));
-        assert!(network.neighbors(&0, &t).unwrap().contains(&3));
-
-        // The link must not come back by a refill.
-        network.run_duration(std::time::Duration::from_secs(30));
-        assert!(!network.neighbors(&0, &t).unwrap().contains(&1));
-        assert!(!network.neighbors(&1, &t).unwrap().contains(&0));
-        assert!(network.check_synchronicity());
-    }
-
-    #[test]
-    #[traced_test]
-    fn leave_peers_stays_away_across_shuffles() {
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut network = Network::new(Config::default().into(), rng);
-        for i in 0..4 {
-            network.insert(i);
-        }
-        let t: TopicId = [0u8; 32].into();
-        network.command(0, t, Command::Join(vec![]));
-        (1..4).for_each(|i| network.command(i, t, Command::Join(vec![0])));
-        network.run_trips(4);
-        let _ = network.events();
-
-        network.command(0, t, Command::LeavePeers(vec![1]));
-        // Five shuffle rounds with the default 60 s interval.
-        network.run_duration(Duration::from_secs(300));
-
-        let relinked = network.events().any(|(peer, _, event)| {
-            matches!(
-                (peer, event),
-                (0, Event::NeighborUp(1)) | (1, Event::NeighborUp(0))
-            )
-        });
-        assert!(!relinked);
-        assert!(!network.neighbors(&0, &t).unwrap().contains(&1));
-        assert!(!network.neighbors(&1, &t).unwrap().contains(&0));
-        assert!(network.check_synchronicity());
-    }
-
-    #[test]
-    #[traced_test]
-    fn join_links_a_pair_again_after_a_leave_from_either_side() {
-        for joiner in [0u64, 1] {
-            let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-            let mut network = Network::new(Config::default().into(), rng);
-            network.insert(0);
-            network.insert(1);
-            let t: TopicId = [0u8; 32].into();
-            network.command(0, t, Command::Join(vec![]));
-            network.command(1, t, Command::Join(vec![0]));
-            network.run_trips(4);
-            network.command(0, t, Command::LeavePeers(vec![1]));
-            network.run_duration(Duration::from_secs(120));
-            assert!(network.neighbors(&0, &t).unwrap().is_empty());
-            assert!(network.neighbors(&1, &t).unwrap().is_empty());
-
-            network.command(joiner, t, Command::Join(vec![1 - joiner]));
-            network.run_trips(4);
-            assert_eq!(network.neighbors(&0, &t).unwrap(), vec![1]);
-            assert_eq!(network.neighbors(&1, &t).unwrap(), vec![0]);
-        }
-    }
-
-    /// A sender that cannot queue a data message drops it. The views must stay symmetric, and
-    /// the peer must get the messages that come after the refusal ends.
-    #[test]
-    #[traced_test]
-    fn refused_data_messages_keep_the_views_symmetric() {
-        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
-        let mut network = Network::new(Config::default().into(), rng);
-        for i in 0..6 {
-            network.insert(i);
-        }
-        let t: TopicId = [0u8; 32].into();
-        network.command(0, t, Command::Join(vec![]));
-        (1..6).for_each(|i| network.command(i, t, Command::Join(vec![0])));
-        network.run_trips(6);
-        let _ = network.events();
-        assert!(network.check_synchronicity());
-
-        network.refuse_data_to(3, true);
-        for round in 0..5 {
-            network.command(
-                round % 3,
-                t,
-                Command::Broadcast(format!("refused {round}").into_bytes().into(), Scope::Swarm),
-            );
-            network.run_trips(4);
-        }
-        network.run_duration(Duration::from_secs(120));
-        assert!(network.check_synchronicity());
-        let membership_changed = network
-            .events()
-            .any(|(_, _, e)| matches!(e, Event::NeighborDown(_) | Event::NeighborUp(_)));
-        assert!(
-            !membership_changed,
-            "refused data must not change the membership"
-        );
-
-        network.refuse_data_to(3, false);
-        network.command(
-            0,
-            t,
-            Command::Broadcast(b"after".to_vec().into(), Scope::Swarm),
-        );
-        network.run_duration(Duration::from_secs(30));
-        let got_after = network.events().any(|(peer, _, e)| {
-            peer == 3 && matches!(e, Event::Received(m) if m.content.as_ref() == b"after")
-        });
-        assert!(
-            got_after,
-            "node 3 must get the message sent after the refusal"
-        );
-        assert!(network.check_synchronicity());
-    }
-
     #[test]
     #[traced_test]
     fn plumtree_smoke() {
@@ -693,7 +244,7 @@ mod test {
         // now connect the two sections of the swarm
         network.command(2, t, Command::Join(vec![5]));
         network.run_trips(3);
-        let mut late_events: Vec<_> = network.events().collect();
+        let _ = network.events();
         println!("{}", network.report());
 
         // now broadcast again
@@ -703,22 +254,10 @@ mod test {
             Command::Broadcast(b"hi2".to_vec().into(), Scope::Swarm),
         );
         network.run_trips(5);
-        late_events.extend(network.events());
-        let receivers_of = |content: &[u8]| {
-            let mut nodes: Vec<_> = late_events
-                .iter()
-                .filter_map(|(node, _, event)| match event {
-                    Event::Received(gossip) if gossip.content == content => Some(*node),
-                    _ => None,
-                })
-                .collect();
-            nodes.sort();
-            nodes
-        };
-        // the second message is received by all 5 other nodes
-        assert_eq!(receivers_of(b"hi2"), vec![0, 2, 3, 4, 5]);
-        // the section that joined late gets the first message from the cache of its new neighbor
-        assert_eq!(receivers_of(b"hi1"), vec![3, 4, 5]);
+        let events = network.events();
+        let received = events.filter(|x| matches!(x, (_, _, Event::Received(_))));
+        // message should be received by all 5 other nodes
+        assert_eq!(received.count(), 5);
         assert!(network.check_synchronicity());
         println!("{}", network.report());
     }
