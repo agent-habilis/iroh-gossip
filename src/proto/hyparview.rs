@@ -10,7 +10,11 @@ use std::collections::{hash_map, HashMap, HashSet, VecDeque};
 
 use derive_more::{From, Sub};
 use n0_future::time::Duration;
-use rand::{rngs::ThreadRng, seq::IteratorRandom, Rng, RngExt};
+use rand::{
+    rngs::ThreadRng,
+    seq::{IndexedRandom, IteratorRandom},
+    Rng, RngExt,
+};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -76,6 +80,9 @@ const MAX_BOOTSTRAP_PEERS: usize = 8;
 /// Maximum number of recent neighbors a topic remembers for a rejoin.
 const MAX_RECENT_NEIGHBORS: usize = 8;
 
+/// How many peers the application can name as uncounted. The rest of a longer list is ignored.
+pub(crate) const MAX_UNCOUNTED_PEERS: usize = 4;
+
 /// Input event for HyParView
 #[derive(Debug)]
 pub enum InEvent<PI> {
@@ -89,6 +96,8 @@ pub enum InEvent<PI> {
     RequestJoin(PI),
     /// Ask a peer to be a neighbor, with low priority.
     RequestNeighbor(PI),
+    /// Name the peers that take no slot of the active view. The list replaces the last one.
+    UncountedPeers(Vec<PI>),
     /// Update the peer data that is transmitted on join requests.
     UpdatePeerData(PeerData),
     /// Drop these peers, and do not dial them until the application joins them again.
@@ -406,6 +415,12 @@ pub struct State<PI, RG = ThreadRng> {
     /// leaves, when a maintenance pass starts a refill, and in each pass while
     /// the node is not short.
     refused: HashSet<PI>,
+    /// Peers that take no slot of the active view: the view holds them beside its capacity.
+    ///
+    /// They count neither for the capacity nor for a neighbor request, and a random eviction
+    /// never picks one. The application names them, for example a node that serves only to let
+    /// others in, so that its link does not cost the member that holds it a place for a peer.
+    uncounted: HashSet<PI>,
     /// Peers that the application left, oldest first, at most `passive_view_capacity`. We do not
     /// keep them as passive peers, so that we do not dial them. A `Join` from either side ends
     /// this, and so do a `Quit` and a request with high priority, which a peer sends when it has
@@ -442,6 +457,7 @@ where
             peer_data: Default::default(),
             alive_disconnect_peers: Default::default(),
             refused: Default::default(),
+            uncounted: Default::default(),
             left: VecDeque::new(),
             refill: RefillLimit::Automatic,
         }
@@ -466,6 +482,9 @@ where
             InEvent::PeerDisconnected(peer) => self.handle_connection_closed(peer, io),
             InEvent::RequestJoin(peer) => self.handle_join(peer, io),
             InEvent::RequestNeighbor(peer) => self.handle_request_neighbor(peer, io),
+            InEvent::UncountedPeers(peers) => {
+                self.uncounted = peers.into_iter().take(MAX_UNCOUNTED_PEERS).collect();
+            }
             InEvent::UpdatePeerData(data) => {
                 self.me_data = Some(data);
             }
@@ -493,7 +512,7 @@ where
         let in_a_view =
             |peer: &PI| self.active_view.contains(peer) || self.passive_view.contains(peer);
         assert!(
-            self.active_view.len() <= self.config.active_view_capacity,
+            self.counted_active_len() <= self.config.active_view_capacity,
             "active view over capacity: {:?}",
             self.active_view
         );
@@ -1042,7 +1061,7 @@ where
     /// One slot short is the normal state: the peer that would fill it is
     /// usually full itself. Partisan refills below half its capacity.
     fn is_short(&self) -> bool {
-        self.active_view.len() < self.config.active_view_capacity.div_ceil(2)
+        self.counted_active_len() < self.config.active_view_capacity.div_ceil(2)
     }
 
     fn passive_is_full(&self) -> bool {
@@ -1050,7 +1069,15 @@ where
     }
 
     fn active_is_full(&self) -> bool {
-        self.active_view.len() >= self.config.active_view_capacity
+        self.counted_active_len() >= self.config.active_view_capacity
+    }
+
+    /// How many peers of the active view take a slot: all but the uncounted ones.
+    fn counted_active_len(&self) -> usize {
+        self.active_view
+            .iter()
+            .filter(|peer| !self.uncounted.contains(peer))
+            .count()
     }
 
     /// Add a peer to the passive view.
@@ -1120,7 +1147,7 @@ where
             .keys()
             .filter(|peer| !self.active_view.contains(*peer) && !self.left.contains(*peer))
             .count();
-        if self.active_view.len() + pending_outside >= self.config.active_view_capacity
+        if self.counted_active_len() + pending_outside >= self.config.active_view_capacity
             || self.refill == RefillLimit::Requests(0)
         {
             return;
@@ -1131,7 +1158,10 @@ where
         // node q is considered failed and removed from p’s passive view; another node q′ is selected
         // at random and a new attempt is made. The procedure is repeated until a connection is established
         // with success." (p7)
-        let priority = match self.active_view.is_empty() {
+        // An uncounted peer takes no slot, so a node with only such peers has no neighbor. It asks
+        // with high priority, which a full peer must accept: with low priority every full peer
+        // refuses, and the node stays alone.
+        let priority = match self.counted_active_len() == 0 {
             true => Priority::High,
             false => Priority::Low,
         };
@@ -1222,7 +1252,14 @@ where
 
     /// Remove a random peer from the active view.
     fn free_random_slot_in_active_view(&mut self, io: &mut impl IO<PI>) {
-        if let Some(index) = self.active_view.pick_random_index(&mut self.rng) {
+        let counted: Vec<usize> = self
+            .active_view
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| !self.uncounted.contains(peer))
+            .map(|(index, _)| index)
+            .collect();
+        if let Some(index) = counted.choose(&mut self.rng).copied() {
             self.remove_active_by_index(index, RemovalReason::Random, io);
         }
     }
@@ -1250,7 +1287,9 @@ where
             }
             return true;
         }
-        match (priority, self.active_is_full()) {
+        // An uncounted peer takes no slot: it makes no room and is never refused for lack of one.
+        let is_full = self.active_is_full() && !self.uncounted.contains(&peer);
+        match (priority, is_full) {
             (Priority::High, is_full) => {
                 if is_full {
                     self.free_random_slot_in_active_view(io);
@@ -1511,6 +1550,256 @@ mod tests {
         state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
 
         assert_eq!(state.refill, RefillLimit::Automatic);
+    }
+
+    /// A state for peer `0` with an active view of `capacity` slots and the uncounted `peers`.
+    fn state_with_uncounted(capacity: usize, seed: u64, peers: &[u32]) -> State<u32, StdRng> {
+        let config = Config {
+            active_view_capacity: capacity,
+            ..Config::default()
+        };
+        let mut state = State::new(0, None, config, StdRng::seed_from_u64(seed));
+        state.handle(InEvent::UncountedPeers(peers.to_vec()), &mut Io::new());
+        state
+    }
+
+    fn neighbor_request(priority: Priority) -> Message<u32> {
+        Message::Neighbor(Neighbor {
+            priority,
+            data: None,
+        })
+    }
+
+    /// The priority of the `Neighbor` message that `io` holds for `peer`.
+    fn neighbor_priority(io: &Io, peer: u32) -> Option<Priority> {
+        io.iter().find_map(|event| match event {
+            TopicOut::SendMessage(to, topic::Message::Swarm(Message::Neighbor(neighbor)))
+                if *to == peer =>
+            {
+                Some(neighbor.priority.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// An uncounted peer takes no slot: a request with low priority finds room beside it.
+    #[test]
+    fn an_uncounted_peer_takes_no_slot_of_the_view() {
+        let mut state = state_with_uncounted(2, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.active_view.insert(1);
+        state.handle(InEvent::RecvMessage(3, neighbor_request(Priority::Low)), io);
+
+        assert!(state.active_view.contains(&3), "{io:?}");
+    }
+
+    /// The control of the test above: a peer that nobody named takes a slot, so a remote cannot
+    /// make itself uncounted.
+    #[test]
+    fn only_a_named_peer_is_uncounted() {
+        let mut state = state_with_uncounted(2, 1, &[]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.active_view.insert(1);
+        state.handle(InEvent::RecvMessage(3, neighbor_request(Priority::Low)), io);
+
+        assert!(!state.active_view.contains(&3), "{io:?}");
+    }
+
+    /// A join to a full view evicts a counted peer and never the uncounted one. The seeds make
+    /// the pick of a random eviction differ, so one that could pick node 9 does so in some.
+    #[test]
+    fn a_join_to_a_full_view_never_evicts_an_uncounted_peer() {
+        for seed in 0..32 {
+            let mut state = state_with_uncounted(2, seed, &[9]);
+            let io = &mut Io::new();
+            for peer in [9, 1, 2] {
+                state.active_view.insert(peer);
+            }
+            state.handle(InEvent::RecvMessage(3, Message::Join(None)), io);
+
+            assert!(state.active_view.contains(&3), "seed {seed}: {io:?}");
+            assert!(state.active_view.contains(&9), "seed {seed}: {io:?}");
+            assert!(
+                !io.iter()
+                    .any(|event| matches!(event, TopicOut::EmitEvent(Event::NeighborDown(9)))),
+                "seed {seed}: {io:?}"
+            );
+        }
+    }
+
+    /// The application names at most `MAX_UNCOUNTED_PEERS` peers, and the last naming replaces
+    /// the set.
+    #[test]
+    fn the_uncounted_peers_are_bounded_and_the_last_naming_replaces_the_set() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::UncountedPeers((1..=100).collect()), io);
+
+        assert_eq!(state.uncounted.len(), MAX_UNCOUNTED_PEERS);
+        assert!(state.uncounted.contains(&1), "the first of the list stay");
+        assert!(!state.uncounted.contains(&100));
+
+        state.handle(InEvent::UncountedPeers(vec![7]), io);
+
+        assert_eq!(state.uncounted, HashSet::from([7]));
+    }
+
+    /// A node whose only link is an uncounted peer has no neighbor. It asks with high priority,
+    /// which a full peer cannot refuse.
+    #[test]
+    fn a_node_with_only_uncounted_links_asks_with_high_priority() {
+        let mut state = state_with_uncounted(2, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.passive_view.insert(5);
+        state.refill_active_from_passive(&[], io);
+
+        assert_eq!(neighbor_priority(io, 5), Some(Priority::High), "{io:?}");
+    }
+
+    /// The control of the test above: a node with a counted link asks with low priority.
+    #[test]
+    fn a_node_with_a_counted_link_asks_with_low_priority() {
+        let mut state = state_with_uncounted(3, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.active_view.insert(1);
+        state.passive_view.insert(5);
+        state.refill_active_from_passive(&[], io);
+
+        assert_eq!(neighbor_priority(io, 5), Some(Priority::Low), "{io:?}");
+    }
+
+    /// The refill counts the counted peers against the capacity: with 1 slot used and 1 free, it
+    /// asks, though the active view holds 2 peers.
+    #[test]
+    fn an_uncounted_peer_leaves_room_for_a_refill() {
+        let mut state = state_with_uncounted(2, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.active_view.insert(1);
+        state.passive_view.insert(5);
+        state.refill_active_from_passive(&[], io);
+
+        assert!(sent_neighbor(io, 5), "{io:?}");
+    }
+
+    /// A node is short when its counted peers are below half the capacity.
+    #[test]
+    fn a_node_that_holds_one_counted_peer_of_four_slots_is_short() {
+        let mut state = state_with_uncounted(4, 1, &[9]);
+        state.active_view.insert(9);
+        state.active_view.insert(1);
+
+        assert!(state.is_short());
+    }
+
+    /// A full node accepts a request with low priority from an uncounted peer: that link takes no
+    /// slot, so it has no reason to be refused.
+    #[test]
+    fn an_uncounted_peer_is_never_refused_for_lack_of_a_slot() {
+        let mut state = state_with_uncounted(1, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(1);
+        state.handle(InEvent::RecvMessage(9, neighbor_request(Priority::Low)), io);
+
+        assert!(state.active_view.contains(&9), "{io:?}");
+        assert!(state.active_view.contains(&1), "{io:?}");
+    }
+
+    /// The `Swarm` messages that `io` holds, with their receivers. It empties `io`.
+    fn swarm_messages(io: &mut Io) -> Vec<(u32, Message<u32>)> {
+        io.drain(..)
+            .filter_map(|event| match event {
+                TopicOut::SendMessage(to, topic::Message::Swarm(message)) => Some((to, message)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A peer with `slots` links in its active view, so that it is full.
+    fn full_peer(me: u32, slots: usize) -> State<u32, StdRng> {
+        let config = Config {
+            active_view_capacity: slots,
+            ..Config::default()
+        };
+        let mut peer = State::new(me, None, config, StdRng::seed_from_u64(u64::from(me)));
+        for link in 0..slots {
+            peer.active_view.insert(1000 + me * 10 + link as u32);
+        }
+        peer
+    }
+
+    /// Runs `rounds` maintenance rounds of `asker` against `fulls`, which answer as the protocol
+    /// does, and carries all messages until none is left. Returns how many `Neighbor` requests
+    /// `asker` sent.
+    fn count_requests_against_full_peers(
+        asker: &mut State<u32, StdRng>,
+        fulls: &mut [State<u32, StdRng>],
+        rounds: usize,
+    ) -> usize {
+        let mut requests = 0;
+        let asker_io = &mut Io::new();
+        for _ in 0..rounds {
+            asker.handle(InEvent::TimerExpired(Timer::DoMaintenance), asker_io);
+            for _ in 0..20 {
+                let out = swarm_messages(asker_io);
+                if out.is_empty() {
+                    break;
+                }
+                for (to, message) in out {
+                    if matches!(message, Message::Neighbor(_)) {
+                        requests += 1;
+                    }
+                    let Some(peer) = fulls.iter_mut().find(|peer| peer.me == to) else {
+                        continue;
+                    };
+                    let peer_io = &mut Io::new();
+                    peer.handle(InEvent::RecvMessage(asker.me, message), peer_io);
+                    for (dest, answer) in swarm_messages(peer_io) {
+                        if dest != asker.me {
+                            continue;
+                        }
+                        let refused = matches!(answer, Message::Disconnect(_));
+                        asker.handle(InEvent::RecvMessage(to, answer), asker_io);
+                        if refused {
+                            asker.handle(InEvent::PeerDisconnected(to), asker_io);
+                        }
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    /// A node whose only link is an uncounted peer asks the full peers that it knows. They accept
+    /// a request with high priority, so the node finds a neighbor with 1 request. With low
+    /// priority every full peer refuses, and the node stays alone.
+    #[test]
+    fn a_node_with_only_uncounted_links_finds_a_neighbor_among_full_peers() {
+        let mut asker = state_with_uncounted(2, 1, &[100]);
+        asker.active_view.insert(100);
+        let mut fulls = vec![full_peer(2, 2), full_peer(3, 2)];
+        for peer in &fulls {
+            asker.passive_view.insert(peer.me);
+        }
+        let requests = count_requests_against_full_peers(&mut asker, &mut fulls, 100);
+
+        assert!(requests < 10, "{requests} requests in 100 rounds");
+        assert!(asker.counted_active_len() >= 1, "the node found a neighbor");
+    }
+
+    /// A request of the application finds room beside an uncounted peer.
+    #[test]
+    fn an_uncounted_peer_does_not_stop_a_request_for_a_link() {
+        let mut state = state_with_uncounted(1, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        state.handle(InEvent::RequestNeighbor(4), io);
+
+        assert!(sent_neighbor(io, 4), "{io:?}");
     }
 
     /// Returns whether a `Neighbor` to `peer` was sent.

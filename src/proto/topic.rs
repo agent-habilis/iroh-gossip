@@ -189,6 +189,8 @@ pub enum Command<PI> {
     Broadcast(#[debug("<{}b>", _0.len())] Bytes, Scope),
     /// Drop these neighbors, and do not dial them until they are joined again.
     LeavePeers(Vec<PI>),
+    /// Name the peers that take no slot of the active view. The list replaces the last one.
+    UncountedPeers(Vec<PI>),
     /// Leave this topic and drop all state.
     Quit,
 }
@@ -276,6 +278,9 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
                         .handle(GossipIn::Broadcast(data, scope), now, io.io)
                 }
                 Command::LeavePeers(peers) => swarm.handle(SwarmIn::Leave(peers), &mut io),
+                Command::UncountedPeers(peers) => {
+                    swarm.handle(SwarmIn::UncountedPeers(peers), &mut io)
+                }
                 Command::Quit => {
                     // The quit empties the active view without a `NeighborDown`.
                     for peer in swarm.active_view.iter() {

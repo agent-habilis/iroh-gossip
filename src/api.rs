@@ -144,6 +144,21 @@ impl GossipSender {
         Ok(())
     }
 
+    /// Names the peers that take no slot of the active view. The set replaces the last one.
+    ///
+    /// The view holds them beside its capacity. They do not count for it, they do not stop a
+    /// [`neighbor_peers`](Self::neighbor_peers) request, and a random eviction never picks one.
+    /// Use it for a peer that serves only to let others in, so that its link costs no place for
+    /// another peer. The node keeps at most 4 names and ignores the rest of a longer list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the gossip actor stopped.
+    pub async fn uncounted_peers(&self, peers: Vec<EndpointId>) -> Result<(), Error> {
+        self.send(Command::UncountedPeers(peers)).await?;
+        Ok(())
+    }
+
     async fn send(&self, command: Command) -> Result<(), Error> {
         self.sender
             .send(command)
@@ -393,6 +408,8 @@ pub(crate) enum Command {
     LeavePeers(Vec<EndpointId>),
     /// Asks a set of peers to be neighbors, with low priority.
     NeighborPeers(Vec<EndpointId>),
+    /// Names the peers that take no slot of the active view.
+    UncountedPeers(Vec<EndpointId>),
 }
 
 impl Command {
