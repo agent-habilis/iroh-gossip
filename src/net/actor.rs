@@ -19,6 +19,7 @@ use tracing::{debug, error_span, trace, warn, Instrument};
 use super::{
     address_lookup::{decode_peer_data, encode_peer_data, GossipAddressLookup},
     conn::{connection_loop, task_output, ConnectionLoopError},
+    dial_log::{DialFailure, DialLog, Level},
     dialer::Dialer,
     peers::{Finished, PeerState, PEER_RETENTION},
     queue::{self, Pushed},
@@ -103,6 +104,8 @@ struct ActorState {
     max_peer_streams: Option<u32>,
     /// Dial machine to connect to peers.
     dialer: Dialer,
+    /// The log level of each failed dial.
+    dial_log: DialLog,
     /// Map of topics to their state.
     topics: HashMap<TopicId, TopicHandles>,
     /// Internal queue of topics to close because all handles were dropped.
@@ -148,6 +151,7 @@ impl Actor {
             send_queue_size,
             max_peer_streams,
             dialer: Dialer::new(endpoint.clone(), alpn),
+            dial_log: Default::default(),
             topics: Default::default(),
             quit_queue: Default::default(),
             follow_ups: Default::default(),
@@ -265,11 +269,12 @@ impl Actor {
                 match res {
                     Ok(conn) => {
                         debug!(peer = %peer_id.fmt_short(), "dial successful");
+                        self.state.dial_log.succeeded(peer_id);
                         self.metrics.actor_tick_dialer_success.inc();
                         self.add_connection(conn);
                     }
                     Err(err) => {
-                        warn!(peer = %peer_id.fmt_short(), "dial failed: {err}");
+                        self.log_failed_dial(peer_id, &err);
                         self.metrics.actor_tick_dialer_failure.inc();
                         self.on_dial_failed(peer_id);
                     }
@@ -400,6 +405,24 @@ impl Actor {
             }
             .instrument(error_span!("conn", peer = %peer_id.fmt_short())),
         );
+    }
+
+    fn log_failed_dial(&mut self, peer_id: EndpointId, err: &iroh::endpoint::ConnectError) {
+        let node_has_neighbor = self
+            .state
+            .topics
+            .keys()
+            .any(|topic| self.proto.neighbors(topic).next().is_some());
+        let level = self.state.dial_log.level(
+            peer_id,
+            DialFailure::of(err),
+            node_has_neighbor,
+            Instant::now(),
+        );
+        match level {
+            Level::Debug => debug!(peer = %peer_id.fmt_short(), "dial failed: {err}"),
+            Level::Warn => warn!(peer = %peer_id.fmt_short(), "dial failed: {err:#}"),
+        }
     }
 
     fn on_dial_failed(&mut self, peer_id: EndpointId) {
