@@ -905,8 +905,26 @@ impl<PI: PeerIdentity> State<PI> {
     }
 
     /// Makes a new neighbor an eager peer.
-    pub(super) fn on_neighbor_up(&mut self, peer: PI) {
+    /// The new neighbor is offered each cached message with an `IHave`. It asks for the ones that
+    /// it misses with a `Graft`, so no duplicate and no `Prune` arises.
+    pub(super) fn on_neighbor_up(&mut self, peer: PI, io: &mut impl IO<PI>) {
         self.add_eager(peer);
+        let offers: Vec<IHave> = self
+            .cache
+            .values()
+            .filter_map(|gossip| {
+                let round = gossip.round()?;
+                Some(IHave {
+                    id: gossip.id,
+                    round,
+                })
+            })
+            .collect();
+        if offers.is_empty() {
+            return;
+        }
+        self.lazy_push_queue.entry(peer).or_default().extend(offers);
+        self.schedule_dispatch(io);
     }
 
     /// Forgets a neighbor that left the topic.
@@ -1078,7 +1096,7 @@ mod test {
         let mut state = State::new(1u32, Config::default(), 1024);
         let now = Instant::now();
         let mut io = VecDeque::new();
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         state.on_neighbor_down(2);
         state.handle(InEvent::RecvMessage(2, Message::Prune), now, &mut io);
         assert!(!state.eager_push_peers.contains(&2));
@@ -1105,8 +1123,8 @@ mod test {
         let mut state = State::new(1u32, Config::default(), 1024);
         let now = Instant::now();
         let mut io = VecDeque::new();
-        state.on_neighbor_up(2);
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(2, &mut VecDeque::new());
+        state.on_neighbor_up(3, &mut VecDeque::new());
         let seen = gossip(b"seen", 1);
         state.handle(
             InEvent::RecvMessage(3, Message::Gossip(seen.clone())),
@@ -1136,7 +1154,7 @@ mod test {
             "a non-neighbor's IHave was kept"
         );
 
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         assert!(
             state.eager_push_peers.contains(&2),
             "a reconnect must restore the peer"
@@ -1185,7 +1203,7 @@ mod test {
         let mut state = State::new(1u32, Config::default(), 1024);
         let now = Instant::now();
         let mut io = VecDeque::new();
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(3, &mut VecDeque::new());
         let message = gossip(b"late payload", 100);
         let ihave = Message::IHave(vec![IHave {
             id: message.id,
@@ -1326,7 +1344,7 @@ mod test {
     fn broadcast_to_2(content: &[u8], scope: Scope, drops: Drops) -> (State<u32>, Dropping) {
         let mut io = Dropping::new(drops);
         let mut state = State::new(1u32, Config::default(), 1024);
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         let content = Bytes::copy_from_slice(content);
         state.handle(InEvent::Broadcast(content, scope), Instant::now(), &mut io);
         (state, io)
@@ -1375,7 +1393,7 @@ mod test {
         let mut io = Dropping::new(Drops::Announcements);
         let mut state = State::new(1u32, Config::default(), 1024);
         // Peer 2 is lazy, so the broadcast queues an announcement for it.
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         state.handle(InEvent::RecvMessage(2, Message::Prune), now, &mut io);
         let content = Bytes::from_static(b"dropped");
         state.handle(InEvent::Broadcast(content, Scope::Swarm), now, &mut io);
@@ -1398,8 +1416,8 @@ mod test {
         let mut io = Dropping::new(Drops::Pushes);
         let mut state = State::new(1u32, Config::default(), 1024);
         let now = Instant::now();
-        state.on_neighbor_up(2);
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(2, &mut VecDeque::new());
+        state.on_neighbor_up(3, &mut VecDeque::new());
         state.handle(
             InEvent::Broadcast(b"dropped".to_vec().into(), Scope::Swarm),
             now,
@@ -1433,7 +1451,7 @@ mod test {
         let mut io = Dropping::new(Drops::Pushes);
         let mut state = State::new(1u32, Config::default(), 1 << 20);
         let now = Instant::now();
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         for _ in 0..2 {
             for i in 0..MAX_DROPPED_PER_PEER + 10 {
                 let content = Bytes::from(i.to_be_bytes().to_vec());
@@ -1463,7 +1481,7 @@ mod test {
 
         // Peer 2 joins and prunes us, which makes it a lazy peer, so broadcasting
         // queues an IHave for it rather than sending the content.
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         state.handle(InEvent::RecvMessage(2, Message::Prune), now, &mut io);
         let content: Bytes = b"hi".to_vec().into();
         state.handle(InEvent::Broadcast(content, Scope::Swarm), now, &mut io);
@@ -1487,7 +1505,7 @@ mod test {
     /// Adds the lazy peer `peer`, which announces `id` after `round` hops.
     fn announce(state: &mut State<u32>, peer: u32, id: MessageId, round: u16, now: Instant) {
         let mut io = VecDeque::new();
-        state.on_neighbor_up(peer);
+        state.on_neighbor_up(peer, &mut VecDeque::new());
         state.handle(InEvent::RecvMessage(peer, Message::Prune), now, &mut io);
         state.handle(InEvent::RecvMessage(peer, ihave(id, round)), now, &mut io);
     }
@@ -1498,7 +1516,7 @@ mod test {
     fn grafted_state(id: MessageId, round: u16, now: Instant) -> State<u32> {
         let mut state = State::new(1u32, Config::default(), 1024);
         let mut io = VecDeque::new();
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         announce(&mut state, 3, id, round, now);
         state.handle(InEvent::TimerExpired(Timer::SendGraft(id)), now, &mut io);
         assert!(matches!(sent_to(&io, 3)[..], [Message::Graft(_)]));
@@ -1624,7 +1642,7 @@ mod test {
         let id = gossip(b"announced twice", 1).id;
         let mut state = State::new(1u32, Config::default(), 1024);
         let mut io = VecDeque::new();
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(3, &mut VecDeque::new());
         state.handle(InEvent::RecvMessage(3, Message::Prune), now, &mut io);
         let ihave = ihave(id, 1);
         state.handle(InEvent::RecvMessage(3, ihave.clone()), now, &mut io);
@@ -1683,7 +1701,7 @@ mod test {
         let now = Instant::now();
         let (mut source, _io) = broadcast_to_2(b"dropped replies", Scope::Swarm, Drops::Pushes);
         let mut receiver = State::new(2u32, Config::default(), 1024);
-        receiver.on_neighbor_up(1);
+        receiver.on_neighbor_up(1, &mut VecDeque::new());
         let mut reply = None;
         for attempt in 0..3 {
             let id = tick(&mut source, now, 2);
@@ -1802,7 +1820,7 @@ mod test {
         let mut state = grafted_state(slow.id, 1, now);
         let mut io = VecDeque::new();
         state.on_neighbor_down(3);
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(3, &mut VecDeque::new());
         io.clear();
         state.handle(InEvent::RecvMessage(2, Message::Gossip(slow)), now, &mut io);
         assert!(
@@ -1824,7 +1842,7 @@ mod test {
 
         let mut sender = State::new(2u32, Config::default(), 1024);
         let mut sender_io = VecDeque::new();
-        sender.on_neighbor_up(1);
+        sender.on_neighbor_up(1, &mut VecDeque::new());
         sender.handle(InEvent::RecvMessage(1, Message::Prune), now, &mut sender_io);
         sender.handle(
             InEvent::Broadcast(content, Scope::Swarm),
@@ -1835,7 +1853,7 @@ mod test {
 
         let mut receiver = State::new(1u32, Config::default(), 1024);
         let mut io = VecDeque::new();
-        receiver.on_neighbor_up(2);
+        receiver.on_neighbor_up(2, &mut VecDeque::new());
         receiver.handle(InEvent::RecvMessage(2, Message::Prune), now, &mut io);
         let ihave = ihave(id, 1);
         receiver.handle(InEvent::RecvMessage(2, ihave), now, &mut io);
@@ -1885,8 +1903,8 @@ mod test {
         let mut state = State::new(1, config.clone(), 1024);
         let now = Instant::now();
         // Peers 2 and 3 are neighbors, and 2 pruned us, so it is lazy.
-        state.on_neighbor_up(2);
-        state.on_neighbor_up(3);
+        state.on_neighbor_up(2, &mut VecDeque::new());
+        state.on_neighbor_up(3, &mut VecDeque::new());
         state.handle(InEvent::RecvMessage(2, Message::Prune), now, &mut io);
         io.clear();
 
@@ -2038,7 +2056,7 @@ mod test {
         let mut io = VecDeque::new();
         let mut state = State::new(1u32, Config::default(), 1024);
         let now = Instant::now();
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         let id = MessageId::from_content(b"hi");
         state.handle(InEvent::RecvMessage(2, ihave(id, 1)), now, &mut io);
 
@@ -2057,7 +2075,7 @@ mod test {
         let mut state = State::new(1u32, Config::default(), max_message_size);
         let now = Instant::now();
         let mut io = VecDeque::new();
-        state.on_neighbor_up(2);
+        state.on_neighbor_up(2, &mut VecDeque::new());
         let ihaves = (0..20_000u32).map(|i| IHave {
             id: MessageId::from_content(&i.to_be_bytes()),
             round: Round(20_000),
@@ -2100,5 +2118,25 @@ mod test {
                 max_gossip_size(len, Scope::Neighbors)
             );
         }
+    }
+
+    /// A neighbor that comes up after a message is offered it, and can pull it.
+    #[test]
+    fn a_new_neighbor_is_offered_the_cached_messages() {
+        let mut state = State::new(1, Default::default(), 1024);
+        let now = Instant::now();
+        let mut io = VecDeque::new();
+        let content = Bytes::from_static(b"early");
+        let id = MessageId::from_content(&content);
+        state.broadcast(content, Scope::Swarm, now, &mut io);
+        io.clear();
+
+        state.on_neighbor_up(2, &mut io);
+        state.handle(InEvent::TimerExpired(Timer::DispatchLazyPush), now, &mut io);
+
+        assert!(io.iter().any(|event| matches!(
+            event,
+            topic::tests::OutEvent::SendMessage(2, topic::Message::Gossip(Message::IHave(offers))) if offers.iter().any(|offer| offer.id == id)
+        )));
     }
 }

@@ -374,6 +374,11 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher> TimeBoundCache<K, V, S> {
         self.map.get_mut(key).map(|(_expires, value)| value)
     }
 
+    /// Iterate over all values in the cache.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|(_expires, value)| value)
+    }
+
     /// Iterate mutably over all values in the cache.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.map.values_mut().map(|(_expires, value)| value)

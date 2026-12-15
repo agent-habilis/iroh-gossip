@@ -1099,6 +1099,25 @@ pub struct Simulator {
     pub network: Network<PeerId, rand::rngs::ChaCha12Rng>,
     /// List of [`RoundStats`] of all previous rounds.
     round_stats: Vec<RoundStats>,
+    /// The contents that each peer received.
+    deliveries: DeliveryLog,
+}
+
+/// The contents that each peer received, over all rounds.
+///
+/// A content reaches a peer once. It can reach it in a later round than the one that sent it: a new
+/// neighbor is offered the cached messages, so a peer that missed a message or joined after it gets
+/// it then.
+#[derive(Debug, Default)]
+struct DeliveryLog {
+    seen: BTreeSet<(PeerId, Bytes)>,
+}
+
+impl DeliveryLog {
+    /// Records that `content` reached `peer`. Returns `false` if it reached the peer before.
+    fn record(&mut self, peer: PeerId, content: &Bytes) -> bool {
+        self.seen.insert((peer, content.clone()))
+    }
 }
 
 impl Simulator {
@@ -1114,6 +1133,7 @@ impl Simulator {
             network: Network::new(network_config, rng),
             config: simulator_config,
             round_stats: Default::default(),
+            deliveries: Default::default(),
         }
     }
 
@@ -1268,20 +1288,23 @@ impl Simulator {
 
         let timeout = self.config.gossip_round_timeout;
         let mut received_count = 0;
+        let deliveries = &mut self.deliveries;
         self.network
             .run_while_with_timeout(timeout, |peer, _topic, event| {
                 if let Event::Received(message) = event {
-                    let set = missing.get_mut(&peer).unwrap();
-                    if !set.remove(&message.content) {
-                        panic!(
-                            "peer {peer} received a message it was not expecting: either a \
-                             duplicate delivery, or a straggler from an earlier round that \
-                             ran past gossip_round_timeout"
-                        );
-                    } else if set.is_empty() {
-                        missing.remove(&peer);
+                    if !deliveries.record(peer, &message.content) {
+                        panic!("peer {peer} received a message twice: a duplicate delivery");
                     }
-                    received_count += 1;
+                    // A message of an earlier round that reaches a peer late is not one of this
+                    // round: it counts for no round.
+                    if let Some(set) = missing.get_mut(&peer) {
+                        if set.remove(&message.content) {
+                            if set.is_empty() {
+                                missing.remove(&peer);
+                            }
+                            received_count += 1;
+                        }
+                    }
                 }
                 received_count != expected_count
             });
@@ -1498,6 +1521,24 @@ mod round_stats_tests {
         assert_eq!(combined.mean.rmr, 3.);
         assert_eq!(combined.mean.duration, Duration::from_millis(3000));
         assert_eq!(combined.len, 4);
+    }
+}
+
+#[cfg(test)]
+mod delivery_log_tests {
+    use super::*;
+
+    /// A second delivery of a content to the same peer is a duplicate. The same content to another
+    /// peer, and another content to the same peer, are not.
+    #[test]
+    fn a_second_delivery_to_the_same_peer_is_a_duplicate() {
+        let mut log = DeliveryLog::default();
+        let content = Bytes::from_static(b"a");
+
+        assert!(log.record(1, &content));
+        assert!(!log.record(1, &content));
+        assert!(log.record(2, &content));
+        assert!(log.record(1, &Bytes::from_static(b"b")));
     }
 }
 

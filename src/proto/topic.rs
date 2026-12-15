@@ -361,7 +361,7 @@ impl<PI: PeerIdentity, E: IO<PI>> IO<PI> for SwarmIO<'_, PI, E> {
 
     fn emit(&mut self, event: Event<PI>) {
         match &event {
-            Event::NeighborUp(peer) => self.gossip.on_neighbor_up(*peer),
+            Event::NeighborUp(peer) => self.gossip.on_neighbor_up(*peer, self.io),
             Event::NeighborDown(peer) => self.gossip.on_neighbor_down(*peer),
             _ => {}
         }
