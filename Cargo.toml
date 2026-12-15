@@ -141,6 +141,11 @@ path = "tests/e2e.rs"
 required-features = ["net"]
 
 [[test]]
+name = "late_relay_neighbor"
+path = "tests/late_relay_neighbor.rs"
+required-features = ["net"]
+
+[[test]]
 name = "paper"
 path = "tests/paper.rs"
 required-features = ["test-utils"]
