@@ -118,6 +118,19 @@ impl GossipSender {
         Ok(())
     }
 
+    /// Drops the links to `peers`, and keeps the other neighbors.
+    ///
+    /// The node does not dial them again until it joins them with [`Self::join_peers`]. A peer
+    /// that has no neighbor left can still link to this node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the gossip actor stopped.
+    pub async fn leave_peers(&self, peers: Vec<EndpointId>) -> Result<(), Error> {
+        self.send(Command::LeavePeers(peers)).await?;
+        Ok(())
+    }
+
     async fn send(&self, command: Command) -> Result<(), Error> {
         self.sender
             .send(command)
@@ -363,6 +376,8 @@ pub(crate) enum Command {
     BroadcastNeighbors(#[debug("Bytes({})", _0.len())] Bytes),
     /// Connects to a set of peers.
     JoinPeers(Vec<EndpointId>),
+    /// Drops the links to a set of peers.
+    LeavePeers(Vec<EndpointId>),
 }
 
 impl Command {

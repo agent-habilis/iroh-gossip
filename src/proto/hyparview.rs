@@ -89,6 +89,8 @@ pub enum InEvent<PI> {
     RequestJoin(PI),
     /// Update the peer data that is transmitted on join requests.
     UpdatePeerData(PeerData),
+    /// Drop these peers, and do not dial them until the application joins them again.
+    Leave(Vec<PI>),
     /// Quit the swarm, informing peers about us leaving.
     Quit,
 }
@@ -402,6 +404,10 @@ pub struct State<PI, RG = ThreadRng> {
     /// leaves, when a maintenance pass starts a refill, and in each pass while
     /// the node is not short.
     refused: HashSet<PI>,
+    /// Peers that the application left. We do not keep them as passive peers, so
+    /// that we do not dial them. A `Join` from either side ends this, and so does a request with
+    /// high priority, which a peer sends when it has no neighbor.
+    left: IndexSet<PI>,
     /// How many more requests a refill may send, see [`RefillLimit`].
     refill: RefillLimit,
 }
@@ -433,6 +439,7 @@ where
             peer_data: Default::default(),
             alive_disconnect_peers: Default::default(),
             refused: Default::default(),
+            left: IndexSet::new(),
             refill: RefillLimit::Automatic,
         }
     }
@@ -458,6 +465,7 @@ where
             InEvent::UpdatePeerData(data) => {
                 self.me_data = Some(data);
             }
+            InEvent::Leave(peers) => self.handle_leave(peers, io),
             InEvent::Quit => self.handle_quit(io),
         }
 
@@ -546,6 +554,7 @@ where
     }
 
     fn handle_join(&mut self, peer: PI, io: &mut impl IO<PI>) {
+        self.left.remove(&peer);
         self.bootstrap_peers.retain(|known| *known != peer);
         self.bootstrap_peers.push_back(peer);
         if self.bootstrap_peers.len() > MAX_BOOTSTRAP_PEERS {
@@ -626,6 +635,34 @@ where
         }
     }
 
+    /// Drops the given peers. The other neighbors stay, and nothing takes the free slots at
+    /// once. The `Disconnect` says that we stay on the topic, so the peer keeps us as a passive
+    /// peer and can reach us when it has no neighbor.
+    fn handle_leave(&mut self, peers: Vec<PI>, io: &mut impl IO<PI>) {
+        for peer in peers {
+            if peer == self.me {
+                continue;
+            }
+            self.left.remove(&peer);
+            self.left.insert(peer);
+            // Only a bound on the memory.
+            if self.left.len() > self.config.passive_view_capacity {
+                self.left.remove_index(0);
+            }
+            self.passive_view.remove(&peer);
+            self.alive_disconnect_peers.remove(&peer);
+            self.pending_neighbor_requests.remove(&peer);
+            self.pending_joins.remove(&peer);
+            self.refused.remove(&peer);
+            if let Some(index) = self.active_view.get_index_of(&peer) {
+                self.active_view.remove_index(index);
+                io.emit(Event::NeighborDown(peer));
+                self.send_disconnect(peer, true, io);
+            }
+            self.forget_peer(&peer);
+        }
+    }
+
     fn handle_quit(&mut self, io: &mut impl IO<PI>) {
         for peer in self.active_view.clone().into_iter() {
             self.active_view.remove(&peer);
@@ -656,6 +693,7 @@ where
 
     fn on_join(&mut self, peer: PI, data: Option<PeerData>, io: &mut impl IO<PI>) {
         self.pending_joins.remove(&peer);
+        self.left.remove(&peer);
         // Drop a neighbor request we may still have pending to this peer. The peer
         // is joining, usually after a restart, so it has no memory of a request we
         // sent it before and will not answer it. While that request is pending,
@@ -689,6 +727,22 @@ where
 
     fn on_forward_join(&mut self, sender: PI, message: ForwardJoin<PI>, io: &mut impl IO<PI>) {
         let peer_id = message.peer.id;
+        // We do not adopt a peer that we left, but its walk is for the swarm.
+        if self.left.contains(&peer_id) {
+            if !message.ttl.expired() {
+                if let Some(next) = self
+                    .active_view
+                    .pick_random_without(&[&sender, &peer_id], &mut self.rng)
+                {
+                    let message = Message::ForwardJoin(ForwardJoin {
+                        peer: message.peer,
+                        ttl: message.ttl.next(),
+                    });
+                    io.send(*next, message);
+                }
+            }
+            return;
+        }
         // If the peer is already in our active view, we renew our neighbor relationship.
         if self.active_view.contains(&peer_id) {
             self.insert_peer_info(message.peer, io);
@@ -734,6 +788,14 @@ where
 
     fn on_neighbor(&mut self, from: PI, details: Neighbor, io: &mut impl IO<PI>) {
         self.pending_joins.remove(&from);
+        // A peer that we left gets in only when it has no neighbor, which its priority says.
+        if self.left.contains(&from) {
+            if matches!(details.priority, Priority::Low) {
+                self.send_disconnect(from, true, io);
+                return;
+            }
+            self.left.remove(&from);
+        }
         // A `Neighbor` is a reply if we have a request out to the peer, and a
         // request otherwise. See `send_neighbor` for the full picture.
         let is_reply = self.pending_neighbor_requests.remove(&from).is_some();
@@ -967,6 +1029,9 @@ where
     ///
     /// Returns whether the peer was added to the passive view.
     fn add_passive(&mut self, peer: PI, data: Option<PeerData>, io: &mut impl IO<PI>) -> bool {
+        if self.left.contains(&peer) {
+            return false;
+        }
         self.insert_peer_info((peer, data).into(), io);
         if peer == self.me || self.active_view.contains(&peer) || self.passive_view.contains(&peer)
         {

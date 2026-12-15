@@ -335,6 +335,7 @@ impl Actor {
                         ProtoCommand::Broadcast(message, Scope::Neighbors)
                     }
                     Command::JoinPeers(peers) => ProtoCommand::Join(peers),
+                    Command::LeavePeers(peers) => ProtoCommand::LeavePeers(peers),
                 };
                 self.handle_in_event(proto::InEvent::Command(topic, command), Instant::now());
             }

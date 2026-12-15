@@ -262,6 +262,73 @@ mod test {
         println!("{}", network.report());
     }
 
+    /// A rendezvous (peer 0) and 3 members that joined it.
+    fn rendezvous_and_members() -> (Network<u64, ChaCha12Rng>, TopicId) {
+        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
+        let mut network = Network::new(Config::default().into(), rng);
+        for i in 0..4 {
+            network.insert(i);
+        }
+        let t: TopicId = [0u8; 32].into();
+        network.command(0, t, Command::Join(vec![]));
+        for i in 1..4 {
+            network.command(i, t, Command::Join(vec![0]));
+        }
+        network.run_trips(4);
+        let _ = network.events();
+        (network, t)
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_peer_that_was_left_is_not_linked_again_while_both_have_neighbors() {
+        let (mut network, t) = rendezvous_and_members();
+        assert!(network.neighbors(&1, &t).unwrap().contains(&0));
+        network.command(1, t, Command::LeavePeers(vec![0]));
+        // 10 shuffles of each node.
+        network.run_duration(std::time::Duration::from_secs(600));
+        let relinks = network
+            .events()
+            .filter(|(peer, _, event)| {
+                matches!(
+                    (peer, event),
+                    (0, Event::NeighborUp(1)) | (1, Event::NeighborUp(0))
+                )
+            })
+            .count();
+        assert_eq!(relinks, 0, "the link came back");
+        let mut of_one = network.neighbors(&1, &t).unwrap();
+        of_one.sort();
+        assert_eq!(of_one, vec![2, 3], "the other neighbors stay");
+        assert!(network.check_synchronicity());
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_peer_that_was_left_links_again_when_it_has_no_neighbor() {
+        let (mut network, t) = rendezvous_and_members();
+        network.command(1, t, Command::LeavePeers(vec![0]));
+        network.run_trips(4);
+        network.command(2, t, Command::Quit);
+        network.command(3, t, Command::Quit);
+        network.run_duration(std::time::Duration::from_secs(60));
+        assert_eq!(network.neighbors(&0, &t).unwrap(), vec![1]);
+        assert_eq!(network.neighbors(&1, &t).unwrap(), vec![0]);
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_join_links_a_peer_that_was_left() {
+        let (mut network, t) = rendezvous_and_members();
+        network.command(1, t, Command::LeavePeers(vec![0]));
+        network.run_duration(std::time::Duration::from_secs(120));
+        network.command(1, t, Command::Join(vec![0]));
+        network.run_trips(4);
+        assert!(network.neighbors(&0, &t).unwrap().contains(&1));
+        assert!(network.neighbors(&1, &t).unwrap().contains(&0));
+        assert!(network.check_synchronicity());
+    }
+
     #[test]
     #[traced_test]
     fn quit() {
