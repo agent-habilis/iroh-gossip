@@ -182,6 +182,9 @@ pub enum Command<PI> {
     /// If the list of peers is empty, will prepare the state and accept incoming join requests,
     /// but only become operational after the first join request by another peer.
     Join(Vec<PI>),
+    /// Ask peers to be neighbors, with low priority. It does nothing before a
+    /// [`Command::Join`].
+    Neighbor(Vec<PI>),
     /// Broadcast a message for this topic.
     Broadcast(#[debug("<{}b>", _0.len())] Bytes, Scope),
     /// Drop these neighbors, and do not dial them until they are joined again.
@@ -261,6 +264,11 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
                 Command::Join(peers) => {
                     for peer in peers {
                         swarm.handle(SwarmIn::RequestJoin(peer), &mut io);
+                    }
+                }
+                Command::Neighbor(peers) => {
+                    for peer in peers {
+                        swarm.handle(SwarmIn::RequestNeighbor(peer), &mut io);
                     }
                 }
                 Command::Broadcast(data, scope) => {

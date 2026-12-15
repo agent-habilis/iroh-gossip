@@ -87,6 +87,8 @@ pub enum InEvent<PI> {
     PeerDisconnected(PI),
     /// Send a join request to a peer.
     RequestJoin(PI),
+    /// Ask a peer to be a neighbor, with low priority.
+    RequestNeighbor(PI),
     /// Update the peer data that is transmitted on join requests.
     UpdatePeerData(PeerData),
     /// Drop these peers, and do not dial them until the application joins them again.
@@ -463,6 +465,7 @@ where
             },
             InEvent::PeerDisconnected(peer) => self.handle_connection_closed(peer, io),
             InEvent::RequestJoin(peer) => self.handle_join(peer, io),
+            InEvent::RequestNeighbor(peer) => self.handle_request_neighbor(peer, io),
             InEvent::UpdatePeerData(data) => {
                 self.me_data = Some(data);
             }
@@ -580,6 +583,19 @@ where
             self.next_join += 1;
             self.pending_joins.insert(peer, id);
             io.schedule(JOIN_RETRY_DELAY, Timer::RetryJoin(peer, id));
+        }
+    }
+
+    /// Asks `peer` to be a neighbor. A full peer refuses, and evicts nobody.
+    ///
+    /// A full node does not ask: it would refuse the reply.
+    fn handle_request_neighbor(&mut self, peer: PI, io: &mut impl IO<PI>) {
+        if peer != self.me
+            && !self.left.contains(&peer)
+            && !self.active_view.contains(&peer)
+            && !self.active_is_full()
+        {
+            self.send_neighbor(peer, Priority::Low, io);
         }
     }
 
@@ -1573,6 +1589,132 @@ mod tests {
             }
         }
         panic!("the two sides kept answering each other");
+    }
+
+    /// Returns a node with the id `me`, `room` places and the neighbors `neighbors`.
+    fn node(me: u32, room: usize, neighbors: &[u32]) -> State<u32, StdRng> {
+        let config = Config {
+            active_view_capacity: room,
+            ..Config::default()
+        };
+        let mut state = State::new(me, None, config, StdRng::seed_from_u64(me.into()));
+        for peer in neighbors {
+            state.active_view.insert(*peer);
+        }
+        state
+    }
+
+    /// A full peer refuses an ask, and keeps each of its neighbors.
+    #[test]
+    fn a_full_peer_refuses_an_ask_and_evicts_nobody() {
+        let (mut asker, mut full) = (node(0, 5, &[4]), node(1, 2, &[2, 3]));
+        let io = &mut Io::new();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+        ferry(&mut asker, &mut full, io);
+
+        assert_eq!(full.active_view.iter().collect::<Vec<_>>(), [&2, &3]);
+        assert_eq!(asker.active_view.iter().collect::<Vec<_>>(), [&4]);
+        // The refusal names other peers, and the refill can ask one of them.
+        assert!(!asker.pending_neighbor_requests.contains_key(&1));
+    }
+
+    /// A peer with a free place takes an ask.
+    #[test]
+    fn a_free_peer_links_on_an_ask() {
+        let (mut asker, mut free) = (node(0, 5, &[2]), node(1, 5, &[3]));
+        let io = &mut Io::new();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+        ferry(&mut asker, &mut free, io);
+
+        assert!(asker.active_view.contains(&1) && free.active_view.contains(&0));
+    }
+
+    /// Two asks that cross give 1 link, and end.
+    #[test]
+    fn two_asks_that_cross_give_one_link() {
+        let (mut a, mut b) = (node(0, 5, &[]), node(1, 5, &[]));
+        let (from_a, from_b) = (&mut Io::new(), &mut Io::new());
+        a.handle(InEvent::RequestNeighbor(1), from_a);
+        b.handle(InEvent::RequestNeighbor(0), from_b);
+        from_a.append(from_b);
+        // Each ask arrives after the other side sent its own.
+        let asks: Vec<_> = from_a
+            .drain(..)
+            .filter_map(|event| match event {
+                TopicOut::SendMessage(to, topic::Message::Swarm(message)) => Some((to, message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 2);
+        for (to, message) in asks {
+            match to {
+                1 => b.handle(InEvent::RecvMessage(0, message), from_a),
+                _ => a.handle(InEvent::RecvMessage(1, message), from_a),
+            }
+        }
+
+        assert!(
+            neighbors_sent(from_a).is_empty(),
+            "an ask was answered twice"
+        );
+        assert_eq!(a.active_view.iter().collect::<Vec<_>>(), [&1]);
+        assert_eq!(b.active_view.iter().collect::<Vec<_>>(), [&0]);
+    }
+
+    /// An ask without an answer ends with its timer.
+    #[test]
+    fn an_ask_without_an_answer_leaves_nothing_pending() {
+        let mut asker = node(0, 5, &[2]);
+        let io = &mut Io::new();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+        assert!(asker.pending_neighbor_requests.contains_key(&1));
+        let timer = io
+            .iter()
+            .find_map(|event| match event {
+                TopicOut::ScheduleTimer(_, topic::Timer::Swarm(timer)) => {
+                    matches!(timer, Timer::PendingNeighborRequest(1, _)).then(|| timer.clone())
+                }
+                _ => None,
+            })
+            .expect("no timeout for the ask");
+
+        asker.handle(InEvent::TimerExpired(timer), io);
+
+        assert!(asker.pending_neighbor_requests.is_empty());
+    }
+
+    /// A full node does not ask: it would refuse the reply.
+    #[test]
+    fn a_full_node_sends_no_ask() {
+        let mut asker = node(0, 2, &[2, 3]);
+        let io = &mut Io::new();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+
+        assert!(neighbors_sent(io).is_empty());
+    }
+
+    /// An ask to a peer that the node left sends nothing: `join_peers` ends a leave, an ask does not.
+    #[test]
+    fn an_ask_to_a_left_peer_does_nothing() {
+        let mut asker = node(0, 5, &[2]);
+        let io = &mut Io::new();
+        asker.handle(InEvent::Leave(vec![1]), io);
+        io.clear();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+
+        assert!(neighbors_sent(io).is_empty());
+        assert!(asker.pending_neighbor_requests.is_empty());
+    }
+
+    /// An ask to a neighbor sends nothing.
+    #[test]
+    fn an_ask_to_a_neighbor_does_nothing() {
+        let mut asker = node(0, 5, &[1]);
+        let io = &mut Io::new();
+        asker.handle(InEvent::RequestNeighbor(1), io);
+
+        assert!(neighbors_sent(io).is_empty());
+        assert!(asker.pending_neighbor_requests.is_empty());
     }
 
     /// A `Disconnect` that arrives after the peer joined again removes the new neighbor (known bug).

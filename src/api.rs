@@ -131,6 +131,19 @@ impl GossipSender {
         Ok(())
     }
 
+    /// Asks `peers` to be neighbors, with low priority.
+    ///
+    /// A full peer refuses and drops no neighbor, unlike on [`Self::join_peers`].
+    /// A node whose own view is full asks nobody.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the gossip actor stopped.
+    pub async fn neighbor_peers(&self, peers: Vec<EndpointId>) -> Result<(), Error> {
+        self.send(Command::NeighborPeers(peers)).await?;
+        Ok(())
+    }
+
     async fn send(&self, command: Command) -> Result<(), Error> {
         self.sender
             .send(command)
@@ -378,6 +391,8 @@ pub(crate) enum Command {
     JoinPeers(Vec<EndpointId>),
     /// Drops the links to a set of peers.
     LeavePeers(Vec<EndpointId>),
+    /// Asks a set of peers to be neighbors, with low priority.
+    NeighborPeers(Vec<EndpointId>),
 }
 
 impl Command {
