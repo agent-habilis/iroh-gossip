@@ -22,7 +22,8 @@ use iroh::{
     Endpoint, EndpointId, RelayMode, SecretKey,
 };
 use iroh_gossip::{
-    Builder, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId, ALPN,
+    Builder, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, MembershipConfig, TopicId,
+    ALPN,
 };
 use n0_error::{bail_any, Result, StdResultExt};
 use n0_future::{task::AbortOnDropHandle, StreamExt};
@@ -242,6 +243,23 @@ impl Sub {
     /// Fails if `peer` goes down within `within`.
     async fn stays_up(&mut self, peer: EndpointId, within: Duration) -> Result {
         match timeout(within, self.fail_on_down(peer)).await {
+            Ok(res) => res,
+            Err(_elapsed) => Ok(()),
+        }
+    }
+
+    /// Fails if `peer` comes up within `within`.
+    async fn stays_down(&mut self, peer: EndpointId, within: Duration) -> Result {
+        let watch = async {
+            loop {
+                match self.rx.try_next().await.std_context("receive")? {
+                    Some(Event::NeighborUp(p)) if p == peer => bail_any!("the neighbor came up"),
+                    Some(_) => {}
+                    None => bail_any!("the topic closed"),
+                }
+            }
+        };
+        match timeout(within, watch).await {
             Ok(res) => res,
             Err(_elapsed) => Ok(()),
         }
@@ -1187,4 +1205,146 @@ async fn broadcast_of_the_content_limit_arrives() -> Result {
         |e| matches!(e, Event::Received(m) if m.content == content),
     )
     .await
+}
+
+/// A node that left a peer drops the link, and neither node dials the other again while both keep
+/// a neighbor.
+///
+/// The three nodes link in a triangle, so a and b are never alone. A node that is alone dials a
+/// left peer again on purpose (see `a_node_alone_joins_a_left_peer_again`).
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+async fn a_left_peer_is_not_dialed_while_both_keep_a_neighbor() -> Result {
+    let lookup = MemoryLookup::new();
+    let mut membership = MembershipConfig::default();
+    membership.shuffle_interval = Duration::from_millis(100);
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        let builder = Gossip::builder().membership_config(membership.clone());
+        nodes.push(Node::spawn_custom(&lookup, SecretKey::generate(), builder, None).await?);
+    }
+    let t = topic("leave_drops");
+    let mut subs = Vec::new();
+    for node in &nodes {
+        subs.push(Sub::new(node, t, vec![]).await?);
+    }
+    let (a, b, c) = (nodes[0].id(), nodes[1].id(), nodes[2].id());
+    subs[1].tx.join_peers(vec![a]).await?;
+    subs[2].tx.join_peers(vec![a]).await?;
+    // `neighbors()` changes only while the receiver is polled, so drain the events.
+    async fn drain(sub: &mut Sub, duration: Duration) {
+        timeout(duration, async { while sub.rx.next().await.is_some() {} })
+            .await
+            .ok();
+    }
+    // The shuffles link b and c: every node has the 2 others as neighbors.
+    for _ in 0..100 {
+        for sub in subs.iter_mut() {
+            drain(sub, Duration::from_millis(30)).await;
+        }
+        if subs.iter().all(|sub| sub.rx.neighbors().count() == 2) {
+            break;
+        }
+    }
+    for sub in &subs {
+        assert_eq!(sub.rx.neighbors().count(), 2, "the triangle is not formed");
+    }
+
+    subs[0].tx.leave_peers(vec![b]).await?;
+    subs[0].neighbor_down(b).await?;
+    subs[1].neighbor_down(a).await?;
+
+    // No NeighborUp between a and b within a bounded wait.
+    let (mut sa, mut sb) = (subs.remove(0), subs.remove(0));
+    let (ra, rb) = tokio::join!(
+        sa.stays_down(b, Duration::from_secs(2)),
+        sb.stays_down(a, Duration::from_secs(2)),
+    );
+    ra?;
+    rb?;
+    assert!(sa.rx.neighbors().any(|n| n == c), "a lost c");
+    assert!(sb.rx.neighbors().any(|n| n == c), "b lost c");
+    assert!(!sa.rx.neighbors().any(|n| n == b), "a linked b again");
+    assert!(!sb.rx.neighbors().any(|n| n == a), "b linked a again");
+    Ok(())
+}
+
+/// The shuffles of a third peer do not link a left peer again, and a join does.
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+async fn leave_peers_is_not_undone_by_shuffles_of_a_third_peer() -> Result {
+    let lookup = MemoryLookup::new();
+    let mut membership = MembershipConfig::default();
+    membership.shuffle_interval = Duration::from_millis(100);
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        let builder = Gossip::builder().membership_config(membership.clone());
+        nodes.push(Node::spawn_custom(&lookup, SecretKey::generate(), builder, None).await?);
+    }
+    let t = topic("leave_shuffles");
+    let mut subs = Vec::new();
+    for node in &nodes {
+        subs.push(Sub::new(node, t, vec![]).await?);
+    }
+    let ids: Vec<EndpointId> = nodes.iter().map(Node::id).collect();
+    let (n1, n2) = (ids[0], ids[1]);
+    subs[1].tx.join_peers(vec![n1]).await?;
+    subs[2].tx.join_peers(vec![n1]).await?;
+    // `neighbors()` changes only while the receiver is polled, so drain the events.
+    async fn drain(sub: &mut Sub, duration: Duration) {
+        timeout(duration, async { while sub.rx.next().await.is_some() {} })
+            .await
+            .ok();
+    }
+    // n1 is linked with n2 and n3, and n2 is linked with n3.
+    for _ in 0..100 {
+        for sub in subs.iter_mut() {
+            drain(sub, Duration::from_millis(30)).await;
+        }
+        if subs[0].rx.neighbors().count() == 2 && subs[1].rx.neighbors().count() == 2 {
+            break;
+        }
+    }
+    assert_eq!(subs[0].rx.neighbors().count(), 2, "n1 needs both neighbors");
+    assert_eq!(subs[1].rx.neighbors().count(), 2, "n2 needs both neighbors");
+
+    subs[0].tx.leave_peers(vec![n2]).await?;
+
+    // 30 shuffle intervals: n3 keeps naming n1 to n2, and n2 to n1.
+    for _ in 0..30 {
+        for sub in subs.iter_mut() {
+            drain(sub, Duration::from_millis(33)).await;
+        }
+    }
+    assert!(
+        !subs[0].rx.neighbors().any(|n| n == n2),
+        "n1 linked n2 again"
+    );
+    assert!(
+        !subs[1].rx.neighbors().any(|n| n == n1),
+        "n2 linked n1 again"
+    );
+    assert!(
+        subs[0].rx.neighbors().any(|n| n != n2),
+        "n1 lost its other neighbor"
+    );
+
+    // A join links the pair again.
+    subs[0].tx.join_peers(vec![n2]).await?;
+    for _ in 0..100 {
+        drain(&mut subs[0], Duration::from_millis(30)).await;
+        drain(&mut subs[1], Duration::from_millis(30)).await;
+        if subs[0].rx.neighbors().any(|n| n == n2) && subs[1].rx.neighbors().any(|n| n == n1) {
+            break;
+        }
+    }
+    assert!(
+        subs[0].rx.neighbors().any(|n| n == n2),
+        "n1 did not link n2"
+    );
+    assert!(
+        subs[1].rx.neighbors().any(|n| n == n1),
+        "n2 did not link n1"
+    );
+    Ok(())
 }
