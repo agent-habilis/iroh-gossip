@@ -404,10 +404,11 @@ pub struct State<PI, RG = ThreadRng> {
     /// leaves, when a maintenance pass starts a refill, and in each pass while
     /// the node is not short.
     refused: HashSet<PI>,
-    /// Peers that the application left. We do not keep them as passive peers, so
-    /// that we do not dial them. A `Join` from either side ends this, and so does a request with
-    /// high priority, which a peer sends when it has no neighbor.
-    left: IndexSet<PI>,
+    /// Peers that the application left, oldest first, at most `passive_view_capacity`. We do not
+    /// keep them as passive peers, so that we do not dial them. A `Join` from either side ends
+    /// this, and so do a `Quit` and a request with high priority, which a peer sends when it has
+    /// no neighbor. A node with no peer at all joins one of them again.
+    left: VecDeque<PI>,
     /// How many more requests a refill may send, see [`RefillLimit`].
     refill: RefillLimit,
 }
@@ -439,7 +440,7 @@ where
             peer_data: Default::default(),
             alive_disconnect_peers: Default::default(),
             refused: Default::default(),
-            left: IndexSet::new(),
+            left: VecDeque::new(),
             refill: RefillLimit::Automatic,
         }
     }
@@ -554,7 +555,10 @@ where
     }
 
     fn handle_join(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        self.left.remove(&peer);
+        if self.left.contains(&peer) {
+            self.pending_neighbor_requests.remove(&peer);
+        }
+        self.end_leave(&peer);
         self.bootstrap_peers.retain(|known| *known != peer);
         self.bootstrap_peers.push_back(peer);
         if self.bootstrap_peers.len() > MAX_BOOTSTRAP_PEERS {
@@ -643,15 +647,14 @@ where
             if peer == self.me {
                 continue;
             }
-            self.left.remove(&peer);
-            self.left.insert(peer);
-            // Only a bound on the memory.
+            self.end_leave(&peer);
+            self.left.push_back(peer);
             if self.left.len() > self.config.passive_view_capacity {
-                self.left.remove_index(0);
+                self.left.pop_front();
             }
             self.passive_view.remove(&peer);
             self.alive_disconnect_peers.remove(&peer);
-            self.pending_neighbor_requests.remove(&peer);
+            // A pending request stays: the reply of the peer can be in flight, see `on_neighbor`.
             self.pending_joins.remove(&peer);
             self.refused.remove(&peer);
             if let Some(index) = self.active_view.get_index_of(&peer) {
@@ -663,7 +666,13 @@ where
         }
     }
 
+    /// Forgets that the application left `peer`.
+    fn end_leave(&mut self, peer: &PI) {
+        self.left.retain(|left| left != peer);
+    }
+
     fn handle_quit(&mut self, io: &mut impl IO<PI>) {
+        self.left.clear();
         for peer in self.active_view.clone().into_iter() {
             self.active_view.remove(&peer);
             self.send_disconnect(peer, false, io);
@@ -693,7 +702,7 @@ where
 
     fn on_join(&mut self, peer: PI, data: Option<PeerData>, io: &mut impl IO<PI>) {
         self.pending_joins.remove(&peer);
-        self.left.remove(&peer);
+        self.end_leave(&peer);
         // Drop a neighbor request we may still have pending to this peer. The peer
         // is joining, usually after a restart, so it has no memory of a request we
         // sent it before and will not answer it. While that request is pending,
@@ -788,13 +797,15 @@ where
 
     fn on_neighbor(&mut self, from: PI, details: Neighbor, io: &mut impl IO<PI>) {
         self.pending_joins.remove(&from);
-        // A peer that we left gets in only when it has no neighbor, which its priority says.
+        // A peer that we left gets in only when it has no neighbor, which its priority says. The
+        // reply to a request of ours keeps the priority of the join, so it is not a request.
         if self.left.contains(&from) {
-            if matches!(details.priority, Priority::Low) {
+            let reply = self.pending_neighbor_requests.remove(&from).is_some();
+            if reply || matches!(details.priority, Priority::Low) {
                 self.send_disconnect(from, true, io);
                 return;
             }
-            self.left.remove(&from);
+            self.end_leave(&from);
         }
         // A `Neighbor` is a reply if we have a request out to the peer, and a
         // request otherwise. See `send_neighbor` for the full picture.
@@ -966,6 +977,10 @@ where
                 if let Some(peer) = recent {
                     self.join(*peer, io);
                 }
+                // To have no neighbor is worse than a link that the application did not want.
+                if let Some(peer) = self.left.iter().choose(&mut self.rng) {
+                    self.join(*peer, io);
+                }
             }
         } else {
             self.passes_alone = 0;
@@ -973,7 +988,7 @@ where
             let requesting = self
                 .pending_neighbor_requests
                 .keys()
-                .any(|peer| !self.active_view.contains(peer));
+                .any(|peer| !self.active_view.contains(peer) && !self.left.contains(peer));
             if self.refill == RefillLimit::Recovery && !requesting {
                 self.refill = RefillLimit::Automatic;
             }
@@ -1082,11 +1097,12 @@ where
 
     /// Asks a passive peer to become a neighbor, within the limit of the refill.
     fn refill_active_from_passive(&mut self, skip_peers: &[&PI], io: &mut impl IO<PI>) {
-        // A pending reply is to a peer already in the active view; count it once.
+        // A pending reply is to a peer already in the active view; count it once. The entry of a
+        // left peer only guards its late reply, see `on_neighbor`, and asks nothing.
         let pending_outside = self
             .pending_neighbor_requests
             .keys()
-            .filter(|peer| !self.active_view.contains(*peer))
+            .filter(|peer| !self.active_view.contains(*peer) && !self.left.contains(*peer))
             .count();
         if self.active_view.len() + pending_outside >= self.config.active_view_capacity
             || self.refill == RefillLimit::Requests(0)
@@ -1359,6 +1375,126 @@ mod tests {
     /// Returns whether any metadata for `peer` is left.
     fn has_metadata(state: &State<u32, StdRng>, peer: u32) -> bool {
         state.peer_data.contains_key(&peer) || state.alive_disconnect_peers.contains(&peer)
+    }
+
+    /// Returns whether a `Join` to `peer` was sent.
+    fn sent_join(io: &Io, peer: u32) -> bool {
+        io.iter().any(|event| {
+            matches!(
+                event,
+                TopicOut::SendMessage(to, topic::Message::Swarm(Message::Join(_))) if *to == peer
+            )
+        })
+    }
+
+    #[test]
+    fn the_left_peers_are_bounded_and_the_latest_stay() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        let bound = state.config.passive_view_capacity as u32;
+        for peer in 1..=bound + 10 {
+            state.handle(InEvent::Leave(vec![peer]), &mut io);
+        }
+        assert_eq!(state.left.len(), bound as usize);
+        assert!(!state.left.contains(&10), "an old leave is forgotten");
+        assert!(state.left.contains(&11));
+        assert!(state.left.contains(&(bound + 10)));
+    }
+
+    #[test]
+    fn a_quit_forgets_the_left_peers() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        state.handle(InEvent::Leave(vec![5]), &mut io);
+        state.handle(InEvent::Quit, &mut io);
+        assert!(state.left.is_empty());
+    }
+
+    /// The peer was never a neighbor nor asked for, so only the set of left peers holds it.
+    #[test]
+    fn a_node_alone_joins_a_left_peer_again() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        state.passive_view.insert(5);
+        state.handle(InEvent::Leave(vec![5]), &mut io);
+        io.clear();
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), &mut io);
+        assert!(sent_join(&io, 5), "{io:?}");
+    }
+
+    /// A leave that comes while the reply of the peer to our `Neighbor` is in flight.
+    ///
+    /// The peer joined us, so our `Neighbor` to it is pending as a request for a reply. The reply
+    /// keeps the high priority of the join. The leave must not take it for a new request.
+    #[test]
+    fn a_reply_in_flight_does_not_end_a_leave() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.active_view.insert(2);
+        state.handle(InEvent::RecvMessage(1, Message::Join(None)), io);
+        assert!(state.active_view.contains(&1));
+        state.handle(InEvent::Leave(vec![1]), io);
+        io.clear();
+        let reply = Neighbor {
+            priority: Priority::High,
+            data: None,
+        };
+        state.handle(InEvent::RecvMessage(1, Message::Neighbor(reply)), io);
+
+        assert!(!state.active_view.contains(&1), "the reply ended the leave");
+        assert!(state.active_view.contains(&2));
+        assert!(!io
+            .iter()
+            .any(|event| matches!(event, TopicOut::EmitEvent(Event::NeighborUp(1)))));
+    }
+
+    /// A join after a leave is not blocked by the request that the leave kept.
+    #[test]
+    fn a_join_after_a_leave_drops_the_kept_request() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.active_view.insert(2);
+        state.handle(InEvent::RecvMessage(1, Message::Join(None)), io);
+        state.handle(InEvent::Leave(vec![1]), io);
+        io.clear();
+        state.handle(InEvent::RequestJoin(1), io);
+
+        assert!(sent_join(io, 1));
+        assert!(!state.pending_neighbor_requests.contains_key(&1));
+    }
+
+    /// The request that a leave kept does not count as a request in flight: the refill goes on.
+    #[test]
+    fn a_leave_with_a_reply_in_flight_still_refills() {
+        let config = Config {
+            active_view_capacity: 1,
+            ..Config::default()
+        };
+        let mut state = State::new(0, None, config, StdRng::seed_from_u64(1));
+        let io = &mut Io::new();
+        state.passive_view.insert(3);
+        state.handle(InEvent::RecvMessage(1, Message::Join(None)), io);
+        state.handle(InEvent::Leave(vec![1]), io);
+        io.clear();
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+
+        assert!(sent_neighbor(io, 3), "{io:?}");
+    }
+
+    /// The request that a leave kept does not hold a recovery open.
+    #[test]
+    fn a_kept_request_does_not_hold_a_recovery() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        for peer in [2, 3, 4] {
+            state.active_view.insert(peer);
+        }
+        state.handle(InEvent::RecvMessage(1, Message::Join(None)), io);
+        state.handle(InEvent::Leave(vec![1]), io);
+        state.refill = RefillLimit::Recovery;
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+
+        assert_eq!(state.refill, RefillLimit::Automatic);
     }
 
     /// Returns whether a `Neighbor` to `peer` was sent.
