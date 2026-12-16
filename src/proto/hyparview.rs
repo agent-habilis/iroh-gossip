@@ -1465,6 +1465,18 @@ mod tests {
         assert!(state.left.is_empty());
     }
 
+    /// No answer comes to the `Join`, so only the call itself can end the leave.
+    #[test]
+    fn a_join_ends_the_leave_when_no_answer_comes() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::Leave(vec![5]), io);
+        state.handle(InEvent::RequestJoin(5), io);
+        state.handle(InEvent::RecvMessage(5, neighbor_request(Priority::Low)), io);
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+    }
+
     /// The peer was never a neighbor nor asked for, so only the set of left peers holds it.
     #[test]
     fn a_node_alone_joins_a_left_peer_again() {
