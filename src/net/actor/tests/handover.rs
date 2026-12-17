@@ -71,3 +71,28 @@ async fn a_neighbor_stays_when_1_of_2_connections_closes() -> Result {
     assert!(actor.joined(&topic), "the neighbor went down");
     Ok(())
 }
+
+/// A peer that restarts dials again. Its new connection writes at once, the old one is not waited for.
+#[tokio::test]
+#[traced_test]
+async fn a_new_connection_of_a_peer_writes_at_once() -> Result {
+    let pair = TestPair::new(3).await?;
+    let (old, _peer_old) = pair.connect_back().await?;
+    let (new, peer_new) = pair.connect_back().await?;
+    let peer_id = pair.ep2.id();
+    let topic: TopicId = blake3::hash(b"restarted peer").into();
+    let mut actor = t_actor().await?;
+    actor.add_connection(old);
+    actor.add_connection(new.clone());
+    assert_eq!(
+        send_state(&actor, peer_id),
+        Some((Some(new.stable_id()), false))
+    );
+
+    push_active(&actor, peer_id, join_message(topic, 1));
+
+    timeout(Duration::from_secs(5), read_next_message(&peer_new))
+        .await
+        .std_context("the message did not go out on the new connection")??;
+    Ok(())
+}

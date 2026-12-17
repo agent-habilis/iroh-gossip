@@ -1348,3 +1348,103 @@ async fn leave_peers_is_not_undone_by_shuffles_of_a_third_peer() -> Result {
     );
     Ok(())
 }
+
+/// Two nodes that dial each other at once. Returns them with a topic each, once linked.
+async fn crossed(round: usize) -> Result<(Node, Node, Sub, Sub)> {
+    let lookup = MemoryLookup::new();
+    let a = Node::spawn(&lookup).await?;
+    let b = Node::spawn(&lookup).await?;
+    let topic = topic(&format!("crossed {round}"));
+    let mut sub_a = Sub::new(&a, topic, vec![]).await?;
+    let mut sub_b = Sub::new(&b, topic, vec![]).await?;
+    let (to_b, to_a) = (vec![b.id()], vec![a.id()]);
+    (sub_a.tx.join_peers(to_b), sub_b.tx.join_peers(to_a))
+        .try_join()
+        .await?;
+    sub_a.neighbor_up(b.id()).await?;
+    sub_b.neighbor_up(a.id()).await?;
+    Ok((a, b, sub_a, sub_b))
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_crossed_link_stays_when_1_connection_closes() -> Result {
+    let mut closed = 0;
+    for round in 0..20 {
+        let (a, b, mut sub_a, mut sub_b) = crossed(round).await?;
+        sleep(Duration::from_secs(1)).await;
+        if open_between(&a, &b) < 2 {
+            continue;
+        }
+        let conn = a
+            .accepted
+            .lock()
+            .expect("poisoned")
+            .iter()
+            .filter(|(peer, _)| *peer == b.id())
+            .find_map(|(_, handle)| handle.upgrade())
+            .std_context("no accepted connection")?;
+        conn.close(7u32.into(), b"closed by the test");
+        closed += 1;
+        (
+            sub_a.stays_up(b.id(), Duration::from_secs(2)),
+            sub_b.stays_up(a.id(), Duration::from_secs(2)),
+        )
+            .try_join()
+            .await
+            .inspect_err(|_| println!("failed in round {round}"))?;
+        sub_a.broadcast(b"from a").await?;
+        sub_b.received(b"from a").await?;
+        sub_b.broadcast(b"from b").await?;
+        sub_a.received(b"from b").await?;
+    }
+    assert!(closed > 10, "only {closed} of 20 rounds had 2 connections");
+    Ok(())
+}
+
+/// A 2nd connection of a linked peer must not close the 1st.
+///
+/// The test opens the 2nd connection itself, so the result does not depend on a race of 2 dials.
+#[tokio::test]
+#[traced_test]
+async fn a_second_connection_of_a_linked_peer_closes_no_connection() -> Result {
+    let lookup = MemoryLookup::new();
+    let (a, b) = (Node::spawn(&lookup).await?, Node::spawn(&lookup).await?);
+    let topic = topic("second connection");
+    let mut sub_a = Sub::new(&a, topic, vec![]).await?;
+    let mut sub_b = Sub::new(&b, topic, vec![]).await?;
+    sub_b.tx.join_peers(vec![a.id()]).await?;
+    sub_a.neighbor_up(b.id()).await?;
+    sub_b.neighbor_up(a.id()).await?;
+    let first = a.open_ids_from(b.id());
+    assert!(!first.is_empty(), "no connection from b");
+    let accepted = || a.accepted.lock().expect("poisoned").len();
+    let before = accepted();
+
+    let second = b
+        .endpoint
+        .connect(a.endpoint.addr(), ALPN)
+        .await
+        .std_context("connect")?;
+    timeout(PROMPT, async {
+        while accepted() == before {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .std_context("a did not accept the 2nd connection")?;
+
+    (
+        sub_a.stays_up(b.id(), Duration::from_secs(2)),
+        sub_b.stays_up(a.id(), Duration::from_secs(2)),
+    )
+        .try_join()
+        .await?;
+    let open = a.open_ids_from(b.id());
+    assert!(
+        first.iter().all(|id| open.contains(id)),
+        "the 2nd connection closed the 1st: {first:?} before, {open:?} open"
+    );
+    second.close(0u32.into(), b"test finished");
+    Ok(())
+}
