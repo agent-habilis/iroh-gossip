@@ -222,6 +222,23 @@ where
     }
 }
 
+/// Capacity below which a drained collection keeps its memory.
+const SHRINK_MIN_CAPACITY: usize = 64;
+
+/// Frees the memory of a burst. It shrinks only past 4 times the length, so that the drain of each
+/// second does not reallocate each time.
+fn shrink_after_drain<K: Hash + Eq, V, S: BuildHasher, T>(
+    map: &mut HashMap<K, V, S>,
+    heap: &mut BinaryHeap<TimerMapEntry<T>>,
+) {
+    if map.capacity() > SHRINK_MIN_CAPACITY && map.capacity() > 4 * map.len() {
+        map.shrink_to(2 * map.len());
+    }
+    if heap.capacity() > SHRINK_MIN_CAPACITY && heap.capacity() > 4 * heap.len() {
+        heap.shrink_to(2 * heap.len());
+    }
+}
+
 /// A [`BinaryHeap`] with entries sorted by [`Instant`]. Allows to process expired items.
 #[derive(Debug)]
 pub struct TimerMap<T> {
@@ -250,15 +267,6 @@ impl<T> TimerMap<T> {
             item,
         };
         self.heap.push(entry);
-    }
-
-    /// Remove and return all entries before and equal to `from`.
-    pub fn drain_until(
-        &mut self,
-        from: &Instant,
-    ) -> impl Iterator<Item = (Instant, T)> + '_ + use<'_, T> {
-        let from = *from;
-        std::iter::from_fn(move || self.pop_before(from))
     }
 
     /// Pop the first entry, if equal or before `limit`.
@@ -349,8 +357,16 @@ impl<K, V, S> TimeBoundCache<K, V, S> {
 impl<K: Hash + Eq + Clone, V, S: BuildHasher> TimeBoundCache<K, V, S> {
     /// Insert an item into the cache, marked with an expiration time.
     pub fn insert(&mut self, key: K, value: V, expires: Instant) {
+        // The heap keeps 1 entry at or before the expiry in the map. A later expiry needs no new
+        // entry: `expire_until` moves the old one forward.
+        let needs_entry = self
+            .map
+            .get(&key)
+            .is_none_or(|(current, _)| expires < *current);
         self.map.insert(key.clone(), (expires, value));
-        self.expiry.insert(expires, key);
+        if needs_entry {
+            self.expiry.insert(expires, key);
+        }
     }
 
     /// Returns `true` if the map contains a value for the specified key.
@@ -394,26 +410,21 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher> TimeBoundCache<K, V, S> {
     ///
     /// Returns the number of items that were removed.
     pub fn expire_until(&mut self, instant: Instant) -> usize {
-        let drain = self.expiry.drain_until(&instant);
         let mut count = 0;
-        for (time, key) in drain {
-            match self.map.entry(key) {
-                hash_map::Entry::Occupied(entry) if entry.get().0 == time => {
-                    // If the entry's time matches that of the item we are draining from the expiry list,
-                    // remove the entry from the map and increase the count of items we removed.
-                    entry.remove();
-                    count += 1;
-                }
-                hash_map::Entry::Occupied(_entry) => {
-                    // If the entry's time does not match the time of the item we are draining,
-                    // do not remove the entry: It means that it was re-added with a later time.
-                }
-                hash_map::Entry::Vacant(_) => {
-                    // If the entry is not in the map, it means that it was already removed,
-                    // which can happen if it was inserted multiple times.
-                }
+        while let Some((time, key)) = self.expiry.pop_before(instant) {
+            let hash_map::Entry::Occupied(entry) = self.map.entry(key) else {
+                continue;
+            };
+            let expires = entry.get().0;
+            if expires == time {
+                entry.remove();
+                count += 1;
+            } else if expires > time {
+                let key = entry.key().clone();
+                self.expiry.insert(expires, key);
             }
         }
+        shrink_after_drain(&mut self.map, &mut self.expiry.heap);
         count
     }
 }
@@ -456,6 +467,10 @@ mod test {
         assert_eq!(set, IndexSet::from_iter([2, 3, 4]));
     }
 
+    fn pop_all_before<T>(map: &mut TimerMap<T>, limit: Instant) -> Vec<(Instant, T)> {
+        std::iter::from_fn(|| map.pop_before(limit)).collect()
+    }
+
     #[test]
     fn timer_map() {
         let mut map = TimerMap::default();
@@ -488,20 +503,17 @@ mod test {
 
         assert_eq!(map.first(), Some(&times[0]));
 
-        let drain = map.drain_until(&now);
         assert_eq!(
-            drain.collect::<Vec<_>>(),
+            pop_all_before(&mut map, now),
             vec![(times[0], -1), (times[0], -2), (times[1], 0),]
         );
         assert_eq!(
             map.to_vec(),
             vec![(times[2], 1), (times[3], 2), (times[3], 3)]
         );
-        let drain = map.drain_until(&now);
-        assert_eq!(drain.collect::<Vec<_>>(), vec![]);
-        let drain = map.drain_until(&(now + Duration::from_secs(10)));
+        assert_eq!(pop_all_before(&mut map, now), vec![]);
         assert_eq!(
-            drain.collect::<Vec<_>>(),
+            pop_all_before(&mut map, now + Duration::from_secs(10)),
             vec![(times[2], 1), (times[3], 2), (times[3], 3)]
         );
     }
@@ -559,5 +571,45 @@ mod test {
         cache.expire_until(t2);
         assert_eq!(cache.get(&4), None);
         assert_eq!(cache.get(&5), Some(&50));
+    }
+
+    #[test]
+    fn a_reinsert_does_not_grow_the_expiry_heap() {
+        let mut cache = TimeBoundCache::default();
+        let t0 = Instant::now();
+        let n = 10_000;
+        for i in 0..n {
+            cache.insert(1, i, t0 + Duration::from_millis(i));
+        }
+        let last = t0 + Duration::from_millis(n - 1);
+        assert_eq!(cache.expiry.heap.len(), 1);
+        // The key lives until its latest expiry, not its first.
+        assert_eq!(cache.expire_until(t0 + Duration::from_millis(5)), 0);
+        assert!(cache.contains_key(&1));
+        assert_eq!(cache.expire_until(last), 1);
+        assert_eq!(cache.expiry.heap.len(), 0);
+    }
+
+    #[test]
+    fn a_drained_cache_frees_its_memory() {
+        let mut cache = TimeBoundCache::default();
+        let t0 = Instant::now();
+        for i in 0..10_000u64 {
+            cache.insert(i, (), t0);
+        }
+        assert_eq!(cache.expire_until(t0), 10_000);
+        assert!(cache.expiry.heap.capacity() < 100);
+        assert!(cache.map.capacity() < 100);
+    }
+
+    #[test]
+    fn an_earlier_reinsert_shortens_the_expiry() {
+        let mut cache = TimeBoundCache::default();
+        let t0 = Instant::now();
+        let (t1, t2) = (t0 + Duration::from_secs(1), t0 + Duration::from_secs(2));
+        cache.insert(1, (), t2);
+        cache.insert(1, (), t1);
+        assert_eq!(cache.expire_until(t1), 1);
+        assert_eq!(cache.expire_until(t2), 0);
     }
 }
