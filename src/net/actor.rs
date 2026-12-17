@@ -342,7 +342,12 @@ impl Actor {
                     Command::BroadcastNeighbors(message) => {
                         ProtoCommand::Broadcast(message, Scope::Neighbors)
                     }
-                    Command::JoinPeers(peers) => ProtoCommand::Join(peers),
+                    Command::JoinPeers(peers) => {
+                        for peer in &peers {
+                            self.state.dialer.redial_if_old(*peer);
+                        }
+                        ProtoCommand::Join(peers)
+                    }
                     Command::LeavePeers(peers) => ProtoCommand::LeavePeers(peers),
                     Command::NeighborPeers(peers) => ProtoCommand::Neighbor(peers),
                     Command::UncountedPeers(peers) => ProtoCommand::UncountedPeers(peers),

@@ -79,10 +79,21 @@ impl Node {
         builder: Builder,
         filter: Option<AcceptFilter>,
     ) -> Result<Self> {
+        Self::spawn_timed(lookup, secret, builder, filter, IDLE_TIMEOUT).await
+    }
+
+    /// As [`Self::spawn_custom`], with a silent peer gone after `idle`.
+    async fn spawn_timed(
+        lookup: &MemoryLookup,
+        secret: SecretKey,
+        builder: Builder,
+        filter: Option<AcceptFilter>,
+        idle: Duration,
+    ) -> Result<Self> {
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(Duration::from_secs(1))
             .max_idle_timeout(Some(
-                IdleTimeout::try_from(IDLE_TIMEOUT).std_context("idle timeout")?,
+                IdleTimeout::try_from(idle).std_context("idle timeout")?,
             ))
             .build();
         let endpoint = Endpoint::builder(presets::Minimal)
@@ -1447,4 +1458,453 @@ async fn a_second_connection_of_a_linked_peer_closes_no_connection() -> Result {
     );
     second.close(0u32.into(), b"test finished");
     Ok(())
+}
+
+/// Forwards datagrams between 1 client and `server`, each one `delay` late.
+async fn slow_path(
+    server: std::net::SocketAddr,
+    delay: Duration,
+) -> Result<(std::net::SocketAddr, AbortOnDropHandle<()>)> {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .std_context("bind")?,
+    );
+    let address = socket.local_addr().std_context("address")?;
+    let task = tokio::spawn(async move {
+        let mut client = None;
+        let mut buffer = vec![0; 65536];
+        while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+            let to = if from == server {
+                let Some(client) = client else { continue };
+                client
+            } else {
+                client = Some(from);
+                server
+            };
+            let (socket, datagram) = (socket.clone(), buffer[..len].to_vec());
+            tokio::spawn(async move {
+                sleep(delay).await;
+                socket.send_to(&datagram, to).await.ok();
+            });
+        }
+    });
+    Ok((address, AbortOnDropHandle::new(task)))
+}
+
+/// The app names a peer again after it started: the dial to it from before must not hold the link.
+#[tokio::test]
+#[traced_test]
+async fn a_peer_that_starts_late_links_when_the_app_joins_it() -> Result {
+    let idle = Duration::from_secs(30);
+    let lookup = MemoryLookup::new();
+    let spawn = |key| Node::spawn_timed(&lookup, key, Gossip::builder(), None, idle);
+    let a = spawn(SecretKey::generate()).await?;
+    let key = SecretKey::generate();
+    // The address takes datagrams and never answers.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").std_context("bind")?;
+    let address = silent.local_addr().std_context("address")?;
+    lookup.set_endpoint_info(iroh::EndpointAddr::new(key.public()).with_ip_addr(address));
+    let topic = topic("late peer");
+    let mut sub = Sub::new(&a, topic, vec![key.public()]).await?;
+    sleep(Duration::from_secs(8)).await;
+
+    let b = spawn(key).await?;
+    let _sub_b = Sub::new(&b, topic, vec![]).await?;
+    let start = std::time::Instant::now();
+    sub.tx.join_peers(vec![b.id()]).await?;
+    let up = |e: &Event| matches!(e, Event::NeighborUp(p) if *p == b.id());
+    sub.wait(Duration::from_secs(60), up).await?;
+    println!("LINKED after {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "linked after {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// With `then_direct`, the dials after the first 5 s have a fast path, so a younger dial wins and
+/// the slow one completes later.
+async fn link_over_a_slow_dial(then_direct: bool) -> Result {
+    let idle = Duration::from_secs(30);
+    let (lookup_a, lookup_b) = (MemoryLookup::new(), MemoryLookup::new());
+    let a = Node::spawn_timed(
+        &lookup_a,
+        SecretKey::generate(),
+        Gossip::builder(),
+        None,
+        idle,
+    )
+    .await?;
+    let b = Node::spawn_timed(
+        &lookup_b,
+        SecretKey::generate(),
+        Gossip::builder(),
+        None,
+        idle,
+    )
+    .await?;
+    let port = b
+        .endpoint
+        .addr()
+        .ip_addrs()
+        .find(|address| address.is_ipv4())
+        .std_context("no IPv4 address")?
+        .port();
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // The answer of the peer arrives after 8 s.
+    let (slow, _path) = slow_path(server, Duration::from_secs(4)).await?;
+    lookup_a.set_endpoint_info(iroh::EndpointAddr::new(b.id()).with_ip_addr(slow));
+
+    let mut b = b;
+    if then_direct {
+        b._accept = accept_each(&b);
+    }
+
+    let topic = topic("slow dial");
+    let _sub_b = Sub::new(&b, topic, vec![]).await?;
+    let mut sub_a = Sub::new(&a, topic, vec![b.id()]).await?;
+    let start = std::time::Instant::now();
+    loop {
+        let up = |e: &Event| matches!(e, Event::NeighborUp(p) if *p == b.id());
+        if sub_a.wait(Duration::from_secs(2), up).await.is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never linked");
+        if then_direct && start.elapsed() >= Duration::from_secs(5) {
+            lookup_a.set_endpoint_info(iroh::EndpointAddr::new(b.id()).with_ip_addr(server));
+        }
+        sub_a.tx.join_peers(vec![b.id()]).await?;
+    }
+    println!("LINKED after {:?}", start.elapsed());
+    // The slow dial needs 8 s for its handshake alone.
+    assert!(
+        !then_direct || start.elapsed() < Duration::from_secs(8),
+        "VOID: the young dial did not win"
+    );
+
+    // A dial that completes later must not leave a second connection, or take the link down.
+    let mut open = vec![open_between(&a, &b)];
+    let samples = async {
+        for _ in 0..10 {
+            sleep(Duration::from_secs(1)).await;
+            open.push(open_between(&a, &b));
+        }
+    };
+    let (up, ()) = tokio::join!(sub_a.stays_up(b.id(), Duration::from_secs(11)), samples);
+    let accepted = |node: &Node| node.accepted.lock().expect("poisoned").len();
+    println!(
+        "CONNECTIONS open per second {open:?}, accepted a={} b={}, stayed up {}",
+        accepted(&a),
+        accepted(&b),
+        up.is_ok()
+    );
+    up?;
+    assert!(open.iter().skip(1).all(|open| *open == 1), "{open:?}");
+    Ok(())
+}
+
+/// A dial that is only slow must end, also when the app names the peer again and again.
+#[tokio::test]
+#[traced_test]
+async fn a_slow_dial_links_while_the_app_joins_the_peer_again() -> Result {
+    link_over_a_slow_dial(false).await
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_slow_dial_that_completes_after_a_fast_one_leaves_1_connection() -> Result {
+    link_over_a_slow_dial(true).await
+}
+
+/// Forwards datagrams between 1 client and `server`. Only the long-header packets of the first
+/// `count` connections are `delay` late, so only the handshakes of those dials are slow. `seen`
+/// gets the time at which each connection began.
+async fn slow_first_dials(
+    server: std::net::SocketAddr,
+    delay: Duration,
+    count: usize,
+    seen: Arc<Mutex<Vec<std::time::Instant>>>,
+) -> Result<(std::net::SocketAddr, AbortOnDropHandle<()>)> {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .std_context("bind")?,
+    );
+    let address = socket.local_addr().std_context("address")?;
+    let task = tokio::spawn(async move {
+        let mut client = None;
+        let mut connections: Vec<Vec<u8>> = Vec::new();
+        let mut buffer = vec![0; 65536];
+        while let Ok((len, from)) = socket.recv_from(&mut buffer).await {
+            let to_client = from == server;
+            let to = if to_client {
+                let Some(client) = client else { continue };
+                client
+            } else {
+                client = Some(from);
+                server
+            };
+            let datagram = buffer[..len].to_vec();
+            // The connection ID of the client: the source one from it, the destination one to it.
+            let client_cid = long_header_cids(&datagram)
+                .map(|(dcid, scid)| if to_client { dcid } else { scid }.to_vec());
+            if let Some(cid) = &client_cid {
+                if !to_client && !connections.contains(cid) {
+                    connections.push(cid.clone());
+                    seen.lock()
+                        .expect("poisoned")
+                        .push(std::time::Instant::now());
+                }
+            }
+            let late = client_cid
+                .is_some_and(|cid| connections.iter().take(count).any(|slow| *slow == cid));
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                if late {
+                    sleep(delay).await;
+                }
+                socket.send_to(&datagram, to).await.ok();
+            });
+        }
+    });
+    Ok((address, AbortOnDropHandle::new(task)))
+}
+
+/// The destination and source connection IDs of a QUIC packet with a long header.
+fn long_header_cids(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+    if datagram.first()? & 0x80 == 0 {
+        return None;
+    }
+    let dcid_end = 6 + usize::from(*datagram.get(5)?);
+    let scid_end = dcid_end + 1 + usize::from(*datagram.get(dcid_end)?);
+    Some((
+        datagram.get(6..dcid_end)?,
+        datagram.get(dcid_end + 1..scid_end)?,
+    ))
+}
+
+/// Keeps every event of a topic, so that none is lost while the test looks at other things.
+fn collect(mut rx: GossipReceiver) -> (Arc<Mutex<Vec<Event>>>, AbortOnDropHandle<()>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let kept = events.clone();
+    let task = tokio::spawn(async move {
+        while let Ok(Some(event)) = rx.try_next().await {
+            kept.lock().expect("poisoned").push(event);
+        }
+    });
+    (events, AbortOnDropHandle::new(task))
+}
+
+/// 2 nodes, where `a` reaches `b` through a path that slows the first `count` dials by 8 s.
+struct SlowDials {
+    a: Node,
+    b: Node,
+    sub_a: Sub,
+    sub_b: Sub,
+    start: std::time::Instant,
+    /// The time at which each dial of `a` began, as the path saw it.
+    seen: Arc<Mutex<Vec<std::time::Instant>>>,
+    _path: AbortOnDropHandle<()>,
+}
+
+/// Links the 2 nodes, with the app naming `b` again every 2 s.
+async fn link_with_slow_dials(count: usize) -> Result<SlowDials> {
+    let idle = Duration::from_secs(30);
+    let (lookup_a, lookup_b) = (MemoryLookup::new(), MemoryLookup::new());
+    let a = Node::spawn_timed(
+        &lookup_a,
+        SecretKey::generate(),
+        Gossip::builder(),
+        None,
+        idle,
+    )
+    .await?;
+    let b = Node::spawn_timed(
+        &lookup_b,
+        SecretKey::generate(),
+        Gossip::builder(),
+        None,
+        idle,
+    )
+    .await?;
+    let port = b
+        .endpoint
+        .addr()
+        .ip_addrs()
+        .find(|address| address.is_ipv4())
+        .std_context("no IPv4 address")?
+        .port();
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let seen = Arc::default();
+    let (proxy, path) =
+        slow_first_dials(server, Duration::from_secs(4), count, Arc::clone(&seen)).await?;
+    lookup_a.set_endpoint_info(iroh::EndpointAddr::new(b.id()).with_ip_addr(proxy));
+
+    // A dial that waits for its handshake must not hold the next one back, as with a router.
+    let mut b = b;
+    b._accept = accept_each(&b);
+
+    let topic = topic("late dial");
+    let sub_b = Sub::new(&b, topic, vec![]).await?;
+    let mut sub_a = Sub::new(&a, topic, vec![b.id()]).await?;
+    let start = std::time::Instant::now();
+    loop {
+        let up = |e: &Event| matches!(e, Event::NeighborUp(p) if *p == b.id());
+        if sub_a.wait(Duration::from_secs(2), up).await.is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never linked");
+        sub_a.tx.join_peers(vec![b.id()]).await?;
+    }
+    println!("LINKED after {:?}", start.elapsed());
+
+    Ok(SlowDials {
+        a,
+        b,
+        sub_a,
+        sub_b,
+        start,
+        seen,
+        _path: path,
+    })
+}
+
+/// Accepts for `node` with 1 task for each incoming connection.
+fn accept_each(node: &Node) -> AbortOnDropHandle<()> {
+    let (endpoint, gossip) = (node.endpoint.clone(), node.gossip.clone());
+    let accepted = node.accepted.clone();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let (gossip, accepted) = (gossip.clone(), accepted.clone());
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                accepted
+                    .lock()
+                    .expect("poisoned")
+                    .push((conn.remote_id(), conn.weak_handle()));
+                gossip.handle_connection(conn).await.ok();
+            });
+        }
+    }))
+}
+
+fn accepted(node: &Node) -> usize {
+    node.accepted.lock().expect("poisoned").len()
+}
+
+/// Both nodes send 10 messages in 10 s. All must arrive, the link must stay, and 1 connection
+/// must be open at the end.
+async fn the_link_holds(
+    a: &Node,
+    b: &Node,
+    tx_a: GossipSender,
+    events_a: Arc<Mutex<Vec<Event>>>,
+    tx_b: GossipSender,
+    events_b: Arc<Mutex<Vec<Event>>>,
+) -> Result {
+    let mut open = vec![open_between(a, b)];
+    for i in 0..10 {
+        tx_a.broadcast(format!("a-{i}").into()).await?;
+        tx_b.broadcast(format!("b-{i}").into()).await?;
+        sleep(Duration::from_secs(1)).await;
+        open.push(open_between(a, b));
+    }
+    sleep(Duration::from_secs(2)).await;
+
+    let count = |events: &Mutex<Vec<Event>>, from: &str| {
+        let events = events.lock().expect("poisoned");
+        let got = (0..10)
+            .filter(|i| {
+                let content = format!("{from}-{i}");
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Received(m) if m.content == content.as_bytes()))
+            })
+            .count();
+        let downs = events
+            .iter()
+            .filter(|e| matches!(e, Event::NeighborDown(_)))
+            .count();
+        (got, downs)
+    };
+    let (a_to_b, downs_b) = count(&events_b, "a");
+    let (b_to_a, downs_a) = count(&events_a, "b");
+    println!(
+        "CONNECTIONS open per second {open:?}, accepted a={} b={}, messages a->b {a_to_b}/10 b->a {b_to_a}/10, neighbor downs a={downs_a} b={downs_b}",
+        accepted(a),
+        accepted(b),
+    );
+    assert_eq!((a_to_b, b_to_a), (10, 10), "messages lost");
+    assert_eq!((downs_a, downs_b), (0, 0), "the link went down");
+    assert!(open.iter().rev().take(5).all(|open| *open == 1), "{open:?}");
+    Ok(())
+}
+
+/// The slow dial completes after a younger one linked the peers. The link must not suffer.
+#[tokio::test]
+#[traced_test]
+async fn a_slow_dial_that_completes_after_the_link_keeps_the_messages() -> Result {
+    let SlowDials {
+        a,
+        b,
+        sub_a,
+        sub_b,
+        start,
+        seen,
+        _path,
+    } = link_with_slow_dials(1).await?;
+    let (tx_a, (events_a, _read_a)) = (sub_a.tx, collect(sub_a.rx));
+    let (tx_b, (events_b, _read_b)) = (sub_b.tx, collect(sub_b.rx));
+    let linked = start.elapsed();
+    assert!(
+        linked < Duration::from_secs(8),
+        "VOID: the young dial did not win"
+    );
+    // Past the time at which the slow dial completes, if it still runs.
+    sleep(Duration::from_secs(14).saturating_sub(linked)).await;
+    println!(
+        "SECOND ACCEPT seen at {:?}, accepted b={}",
+        start.elapsed(),
+        accepted(&b)
+    );
+
+    // Each dial that began counts, so this is at least the most that ran at once.
+    let dials = seen.lock().expect("poisoned").len();
+    println!("SECOND ACCEPT most dials at once <= {dials}");
+    assert!(dials <= 2, "{dials} dials began");
+
+    the_link_holds(&a, &b, tx_a, events_a, tx_b, events_b).await
+}
+
+/// The first dial completes while a younger one still runs.
+#[tokio::test]
+#[traced_test]
+async fn a_dial_that_completes_while_a_younger_one_runs_keeps_the_messages() -> Result {
+    let SlowDials {
+        a,
+        b,
+        sub_a,
+        sub_b,
+        start,
+        seen,
+        _path,
+    } = link_with_slow_dials(2).await?;
+    let seen = seen.lock().expect("poisoned").clone();
+    let second = seen.get(1).map(std::time::Instant::elapsed);
+    println!(
+        "PENDING at the link after {:?}: dials seen={}, the second began {second:?} ago",
+        start.elapsed(),
+        seen.len()
+    );
+    assert!(
+        second.is_some_and(|age| age < Duration::from_secs(8)),
+        "VOID: no dial was pending"
+    );
+    let (tx_a, (events_a, _read_a)) = (sub_a.tx, collect(sub_a.rx));
+    let (tx_b, (events_b, _read_b)) = (sub_b.tx, collect(sub_b.rx));
+    the_link_holds(&a, &b, tx_a, events_a, tx_b, events_b).await
 }
