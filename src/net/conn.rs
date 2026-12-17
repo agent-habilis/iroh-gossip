@@ -2,6 +2,7 @@
 
 use std::{
     collections::{hash_map, BTreeMap, HashMap},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -111,6 +112,22 @@ pub(super) async fn retire(mut ours: watch::Receiver<bool>, mut theirs: watch::R
     }
 }
 
+/// A queue lease for a connection that did not write, and the topics that want the peer.
+pub(super) type Takeover = (QueueLease, Vec<TopicId>);
+
+/// The queue of a connection: its lease from the start, and the ones it can get later.
+#[derive(Default)]
+pub(super) struct Leases {
+    pub(super) first: Option<QueueLease>,
+    pub(super) later: Option<mpsc::UnboundedReceiver<Takeover>>,
+}
+
+impl From<Option<QueueLease>> for Leases {
+    fn from(first: Option<QueueLease>) -> Self {
+        Self { first, later: None }
+    }
+}
+
 /// Runs the I/O of a connection, and closes it on an abort or once it carries no stream.
 ///
 /// Returns `true` if the end of the connection does not count as a disconnect.
@@ -125,7 +142,7 @@ pub(super) async fn connection_loop(
     from: PublicKey,
     conn: Connection,
     aborted: CancellationToken,
-    queue_lease: Option<QueueLease>,
+    leases: impl Into<Leases>,
     initial_topics: Vec<TopicId>,
     in_event_tx: mpsc::Sender<InEvent>,
     max_message_size: usize,
@@ -135,14 +152,15 @@ pub(super) async fn connection_loop(
     let mut handles_close_rx = handles_close.subscribe();
     // Here, so that the flags outlive the loops. The send flag starts set, as a
     // new writer can wait for the lock of the queue.
+    let Leases {
+        first: queue_lease,
+        mut later,
+    } = leases.into();
     let our_streams = watch::Sender::new(queue_lease.is_some());
     let their_streams = watch::Sender::new(false);
 
-    let queue_closed = queue_lease.as_ref().map(QueueLease::closing);
-    let send_loop = queue_lease.map(|lease| {
-        let flag = our_streams.clone();
-        SendLoop::new(conn.clone(), lease, max_message_size, flag, initial_topics)
-    });
+    // Of the last lease, to read after the I/O ends.
+    let queue_closed = Mutex::new(queue_lease.as_ref().map(QueueLease::closing));
     let mut recv_loop = RecvLoop::new(
         from,
         conn.clone(),
@@ -155,14 +173,32 @@ pub(super) async fn connection_loop(
     let io = async {
         let recv_fut = recv_loop.run().instrument(error_span!("recv"));
         tokio::pin!(recv_fut);
-        if let Some(send_loop) = send_loop {
+        let mut next = queue_lease.map(|lease| (lease, initial_topics));
+        loop {
+            if let Some((lease, topics)) = next.take() {
+                *queue_closed.lock().expect("not poisoned") = Some(lease.closing());
+                our_streams.send_replace(true);
+                let flag = our_streams.clone();
+                let send_loop = SendLoop::new(conn.clone(), lease, max_message_size, flag, topics);
+                tokio::select! {
+                    res = send_loop.run().instrument(error_span!("send")) => res?,
+                    _ = &mut recv_fut => return Ok(()),
+                }
+            }
+            // We are done sending. The peer may still send on this connection, as two
+            // peers that dialed each other can each use a different one. The queue can
+            // come to this one when the connection that writes it ends.
+            let Some(leases) = later.as_mut() else {
+                break;
+            };
             tokio::select! {
-                res = send_loop.run().instrument(error_span!("send")) => res?,
                 _ = &mut recv_fut => return Ok(()),
+                takeover = leases.recv() => match takeover {
+                    Some(takeover) => next = Some(takeover),
+                    None => break,
+                },
             }
         }
-        // We are done sending. The peer may still send on this connection, as two
-        // peers that dialed each other can each use a different one.
         recv_fut.await;
         Ok(())
     };
@@ -194,7 +230,11 @@ pub(super) async fn connection_loop(
             );
             // Read now, as a topic may open the queue before the actor sees the end.
             // A message from then on needs a new dial, not a disconnect.
-            let queue_was_closed = queue_closed.is_some_and(|closed| *closed.borrow());
+            let queue_was_closed = queue_closed
+                .lock()
+                .expect("not poisoned")
+                .as_ref()
+                .is_some_and(|closed| *closed.borrow());
             if retired_by_peer || queue_was_closed {
                 Ok(true)
             } else {

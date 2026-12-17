@@ -4,10 +4,11 @@ use std::{collections::HashSet, time::Duration};
 
 use iroh::endpoint::Side;
 use n0_future::time::Instant;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    conn::Takeover,
     queue::{Pushed, QueueLease, SendQueue},
     ProtoMessage,
 };
@@ -63,6 +64,8 @@ pub(super) struct PeerState {
     /// wanting the peer, the actor removes it, and tells the writer to close
     /// its stream.
     open_topic_streams: HashSet<TopicId>,
+    /// The live connections that can take the queue when its writer ends, oldest first.
+    takeovers: Vec<(ConnId, mpsc::UnboundedSender<Takeover>)>,
 }
 
 impl PeerState {
@@ -78,6 +81,7 @@ impl PeerState {
             queue,
             aborted,
             writer: None,
+            takeovers: Vec::new(),
             connections: 0,
             forget_at: None,
             handles_close: watch::channel(false).0,
@@ -197,6 +201,35 @@ impl PeerState {
         }
     }
 
+    /// Registers a connection that can take the queue later.
+    pub(super) fn add_takeover(&mut self, id: ConnId) -> mpsc::UnboundedReceiver<Takeover> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.takeovers.push((id, tx));
+        rx
+    }
+
+    /// Drops all of them, as after a peer that aborted: both sides must see a disconnect.
+    pub(super) fn forget_takeovers(&mut self) {
+        self.takeovers.clear();
+    }
+
+    /// Gives the queue to the newest connection that can take it. Returns whether one did.
+    pub(super) fn hand_over(&mut self, topics: Vec<TopicId>) -> bool {
+        while let Some((id, tx)) = self.takeovers.last() {
+            let id = *id;
+            if !tx.is_closed() {
+                let lease = self.queue.lease();
+                if tx.send((lease, topics.clone())).is_ok() {
+                    self.writer = Some(id);
+                    self.add_topic_streams(&topics);
+                    return true;
+                }
+            }
+            self.takeovers.pop();
+        }
+        false
+    }
+
     /// Counts a finished connection, and returns what the caller does next.
     ///
     /// When the writer of an open queue ended, the caller reports a disconnect,
@@ -215,12 +248,16 @@ impl PeerState {
             .connections
             .checked_sub(1)
             .expect("finished connection must have been registered");
+        self.takeovers.retain(|(other, _)| *other != id);
         if self.writer != Some(id) {
             self.retain_if_idle(now);
             Finished::Quiet
         } else if self.queue.is_closed() || (retired && self.queue.is_empty()) {
             self.discard_queue(now);
             Finished::Quiet
+        } else if !self.takeovers.is_empty() {
+            self.writer = None;
+            Finished::Handover
         } else if retired {
             self.writer = None;
             Finished::Redial
@@ -249,6 +286,8 @@ impl PeerState {
 pub(super) enum Finished {
     /// Nothing.
     Quiet,
+    /// Give the queue to another live connection. No disconnect.
+    Handover,
     /// Report that the peer disconnected.
     Disconnected,
     /// Dial the peer again, for the messages that a retired writer left.

@@ -41,6 +41,7 @@ use crate::{
 mod dials;
 mod direct;
 mod gossip;
+mod handover;
 mod retire;
 mod scheduling;
 mod shutdown;

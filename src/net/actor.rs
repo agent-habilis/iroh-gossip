@@ -6,7 +6,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use iroh::{endpoint::Connection, Endpoint, EndpointAddr, EndpointId, PublicKey, Watcher};
+use iroh::{
+    endpoint::{Connection, ConnectionError},
+    Endpoint, EndpointAddr, EndpointId, PublicKey, Watcher,
+};
 use n0_future::{
     task::JoinSet,
     time::{self, Duration, Instant, Interval, MissedTickBehavior},
@@ -18,7 +21,7 @@ use tracing::{debug, error_span, trace, warn, Instrument};
 
 use super::{
     address_lookup::{decode_peer_data, encode_peer_data, GossipAddressLookup},
-    conn::{connection_loop, task_output, ConnectionLoopError},
+    conn::{connection_loop, task_output, ConnectionLoopError, Leases, CLOSE_QUEUE_FULL},
     dial_log::{DialFailure, DialLog, Level},
     dialer::Dialer,
     peers::{Finished, PeerState, PEER_RETENTION},
@@ -378,6 +381,10 @@ impl Actor {
         };
         peer.add_topic_streams(&initial_topics);
 
+        let leases = Leases {
+            first: queue_lease,
+            later: Some(peer.add_takeover(conn.stable_id())),
+        };
         let aborted = peer.aborted.clone();
         let handles_close = peer.handles_close.clone();
         let max_message_size = self.proto.max_message_size();
@@ -390,7 +397,7 @@ impl Actor {
                     peer_id,
                     conn.clone(),
                     aborted,
-                    queue_lease,
+                    leases,
                     initial_topics,
                     in_event_tx,
                     max_message_size,
@@ -466,14 +473,27 @@ impl Actor {
         let error = task_result.err();
         debug!(%reason, ?error, "connection closed");
         let now = Instant::now();
-        let finished = self
+        let peer = self
             .state
             .peers
             .get_mut(&peer_id)
-            .expect("unfinished connection must keep its peer state")
-            .connection_finished(conn.stable_id(), now, retired);
+            .expect("unfinished connection must keep its peer state");
+        if matches!(
+            &reason,
+            ConnectionError::ApplicationClosed(close) if close.error_code == CLOSE_QUEUE_FULL.into()
+        ) {
+            peer.forget_takeovers();
+        }
+        let finished = peer.connection_finished(conn.stable_id(), now, retired);
         match finished {
             Finished::Quiet => {}
+            Finished::Handover => {
+                let topics: Vec<TopicId> = self.proto.topics_wanting(&peer_id).collect();
+                let peer = self.state.peers.get_mut(&peer_id).expect("checked above");
+                if !peer.hand_over(topics) {
+                    self.handle_in_event(InEvent::PeerDisconnected(peer_id), now);
+                }
+            }
             Finished::Disconnected => {
                 debug!("active send connection closed, mark peer as disconnected");
                 self.handle_in_event(InEvent::PeerDisconnected(peer_id), now);
