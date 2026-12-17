@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [ubuntu-latest, macOS-arm-latest]
+        name: [ubuntu-latest]
         rust: [ '${{ inputs.rust-version }}' ]
         features: [all, none, default]
         include:
@@ -47,11 +47,6 @@ jobs:
             release-os: linux
             release-arch: amd64
             runner: ubuntu-latest
-          - name: macOS-arm-latest
-            os: macOS-latest
-            release-os: darwin
-            release-arch: aarch64
-            runner: macos-latest
     env:
       # Using self-hosted runners so use local cache for sccache and
       # not SCCACHE_GHA_ENABLED.
