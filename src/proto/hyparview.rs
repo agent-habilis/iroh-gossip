@@ -3563,4 +3563,22 @@ mod delivery_tests {
 
         assert_eq!(forward_joins_of(&io, 1), vec![2, 3]);
     }
+
+    #[test]
+    fn a_join_of_a_peer_in_the_passive_view_starts_a_walk() {
+        let mut contact = with_active(0, &[2, 3]);
+        let mut io = Io::new();
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+        let disconnect = Disconnect {
+            alive: true,
+            _respond: false,
+        };
+        recv(&mut contact, 1, Message::Disconnect(disconnect), &mut io);
+        assert!(contact.passive_view.contains(&1));
+        io.clear();
+
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+
+        assert_eq!(forward_joins_of(&io, 1), vec![2, 3]);
+    }
 }
