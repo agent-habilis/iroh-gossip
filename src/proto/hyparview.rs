@@ -747,6 +747,7 @@ where
         // request before its own Join reached us. Then the peer gets one Neighbor
         // more than needed and takes it as the reply to its own.
         self.pending_neighbor_requests.remove(&peer);
+        let already_active = self.active_view.contains(&peer);
         // "A node that receives a join request will start by adding the new
         // node to its active view, even if it has to drop a random node from it. (6)"
         self.add_active(peer, data.clone(), Priority::High, true, io);
@@ -758,6 +759,13 @@ where
         // and Passive Random Walk Length (PRWL), that specifies at which point in the walk the node
         // is inserted in a passive view. To use these parameters, the ForwardJoin request carries
         // a “time to live” field that is initially set to ARWL and decreased at every hop. (7)"
+        // A joiner that waits for a slow link sends its `Join` again and again, and the first copy
+        // ran the walk. A peer whose connection was lost is not active, so its next `Join` is a
+        // first one. A peer that restarts while we still hold its old connection gets its answer
+        // but no walk until that connection ends.
+        if already_active {
+            return;
+        }
         let ttl = self.config.active_walk_ttl();
         let peer_info = PeerInfo { id: peer, data };
         for node in self.active_view.iter_without(&peer) {
@@ -3495,5 +3503,64 @@ mod delivery_tests {
             "the joiner is linked to {:?} only",
             view.iter().collect::<Vec<_>>()
         );
+    }
+
+    fn forward_joins_of(io: &Io, joiner: u64) -> Vec<u64> {
+        let mut to: Vec<u64> = sent(io)
+            .into_iter()
+            .filter_map(|(to, message)| match message {
+                Message::ForwardJoin(forward) if forward.peer.id == joiner => Some(to),
+                _ => None,
+            })
+            .collect();
+        to.sort_unstable();
+        to
+    }
+
+    #[test]
+    fn a_repeated_join_of_an_active_peer_starts_no_forward_join() {
+        let mut contact = with_active(0, &[2, 3]);
+        let mut io = Io::new();
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+        assert_eq!(forward_joins_of(&io, 1), vec![2, 3]);
+        io.clear();
+
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+
+        assert!(forward_joins_of(&io, 1).is_empty(), "{:?}", sent(&io));
+        assert!(contact.active_view.contains(&1));
+    }
+
+    // A peer that restarted sends a `Join` while our request to it has no answer.
+    #[test]
+    fn a_join_of_an_active_peer_with_an_unanswered_request_is_answered() {
+        let mut contact = state(0, 0);
+        let mut io = Io::new();
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+        io.clear();
+
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+
+        assert!(
+            sent(&io)
+                .iter()
+                .any(|(to, message)| *to == 1 && matches!(message, Message::Neighbor(_))),
+            "{:?}",
+            sent(&io)
+        );
+    }
+
+    #[test]
+    fn a_join_of_a_peer_that_was_dropped_starts_a_walk() {
+        let mut contact = with_active(0, &[2, 3]);
+        let mut io = Io::new();
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+        contact.handle(InEvent::PeerDisconnected(1), &mut io);
+        assert!(!contact.active_view.contains(&1));
+        io.clear();
+
+        recv(&mut contact, 1, Message::Join(None), &mut io);
+
+        assert_eq!(forward_joins_of(&io, 1), vec![2, 3]);
     }
 }
