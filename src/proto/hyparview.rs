@@ -789,8 +789,22 @@ where
         }
         // If the peer is already in our active view, we renew our neighbor relationship.
         if self.active_view.contains(&peer_id) {
-            self.insert_peer_info(message.peer, io);
+            self.insert_peer_info(message.peer.clone(), io);
             self.send_neighbor(peer_id, Priority::High, io);
+            // The walk goes on. The contact node of a `Join` holds the joiner already, so a walk
+            // that stopped here would stop there, and the joiner would get no other link.
+            if !message.ttl.expired() {
+                if let Some(next) = self
+                    .active_view
+                    .pick_random_without(&[&sender, &peer_id], &mut self.rng)
+                {
+                    let message = Message::ForwardJoin(ForwardJoin {
+                        peer: message.peer,
+                        ttl: message.ttl.next(),
+                    });
+                    io.send(*next, message);
+                }
+            }
         }
         // "i) If the time to live is equal to zero or if the number of nodes in p’s active view is equal to one,
         // it will add the new node to its active view (7)"
@@ -3397,6 +3411,89 @@ mod tests {
         assert!(
             delays[6] != delays[7],
             "the delays should vary, got {delays:?}"
+        );
+    }
+}
+
+/// Tests of single nodes and of small meshes with every message delivered by hand.
+#[cfg(test)]
+mod delivery_tests {
+    use std::collections::VecDeque;
+
+    use rand::{rngs::ChaCha12Rng, SeedableRng};
+
+    use super::*;
+    use crate::proto::topic;
+
+    type Io = VecDeque<topic::tests::OutEvent<u64>>;
+    type TestState = State<u64, ChaCha12Rng>;
+
+    fn state(me: u64, seed: u64) -> TestState {
+        State::new(
+            me,
+            None,
+            Config::default(),
+            ChaCha12Rng::seed_from_u64(seed),
+        )
+    }
+
+    fn with_active(me: u64, peers: &[u64]) -> TestState {
+        let mut state = state(me, me);
+        for peer in peers {
+            state.active_view.insert(*peer);
+        }
+        state
+    }
+
+    fn recv(state: &mut TestState, from: u64, message: Message<u64>, io: &mut Io) {
+        state.handle(InEvent::RecvMessage(from, message), io);
+    }
+
+    fn sent(io: &Io) -> Vec<(u64, Message<u64>)> {
+        io.iter()
+            .filter_map(|event| match event {
+                topic::tests::OutEvent::SendMessage(to, topic::Message::Swarm(message)) => {
+                    Some((*to, message.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Delivers in order each message that `from` sent and each answer to it. Node `i` is at
+    /// index `i`. No timer fires.
+    fn deliver_all(states: &mut [TestState], from: u64, io: &mut Io) {
+        let mut queue: VecDeque<(u64, u64, Message<u64>)> =
+            sent(io).into_iter().map(|(to, m)| (from, to, m)).collect();
+        io.clear();
+        for _ in 0..1000 {
+            let Some((from, to, message)) = queue.pop_front() else {
+                return;
+            };
+            recv(&mut states[to as usize], from, message, io);
+            queue.extend(sent(io).into_iter().map(|(next, m)| (to, next, m)));
+            io.clear();
+        }
+        panic!("the exchange did not end");
+    }
+
+    #[test]
+    fn a_joiner_gets_a_link_to_a_peer_that_it_did_not_join_through() {
+        let mut nodes = [
+            with_active(0, &[1, 2]),
+            with_active(1, &[0, 2]),
+            with_active(2, &[0, 1]),
+            state(3, 3),
+        ];
+        let mut io = Io::new();
+        nodes[3].handle(InEvent::RequestJoin(0), &mut io);
+        deliver_all(&mut nodes, 3, &mut io);
+
+        let view = &nodes[3].active_view;
+        assert!(
+            view.contains(&1) || view.contains(&2),
+            "the joiner is linked to {:?} only",
+            view.iter().collect::<Vec<_>>()
         );
     }
 }
