@@ -1428,6 +1428,17 @@ enum RemovalReason {
 }
 
 #[cfg(test)]
+impl<PI> Message<PI> {
+    /// A walk of `id` that ends at the receiver.
+    pub(crate) fn test_forward_join(id: PI, data: PeerData) -> Self {
+        Self::ForwardJoin(ForwardJoin {
+            peer: (id, Some(data)).into(),
+            ttl: Ttl(0),
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
 
@@ -1441,6 +1452,27 @@ mod tests {
     /// A state for peer `0` with the default config.
     fn new_state() -> State<u32, StdRng> {
         State::new(0, None, Config::default(), StdRng::seed_from_u64(1))
+    }
+
+    #[test]
+    fn a_forward_join_does_not_replace_the_data_of_a_known_peer() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        let walk = |data| Message::test_forward_join(1, PeerData::new(vec![data]));
+        state.handle(InEvent::RecvMessage(2, walk(1)), &mut io);
+        state.handle(InEvent::RecvMessage(3, walk(2)), &mut io);
+        assert_eq!(state.peer_data.get(&1), Some(&PeerData::new(vec![1])));
+    }
+
+    #[test]
+    fn peer_data_of_unknown_peers_stays_bounded() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        for peer in 100..2100 {
+            let walk = Message::test_forward_join(peer, PeerData::new(vec![1]));
+            state.handle(InEvent::RecvMessage(2, walk), &mut io);
+        }
+        assert!(state.peer_data.len() <= 1024, "{}", state.peer_data.len());
     }
 
     /// Seeds the metadata a peer accumulates while it is known to us.

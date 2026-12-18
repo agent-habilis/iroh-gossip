@@ -38,6 +38,7 @@ use crate::{
     Error,
 };
 
+mod addresses;
 mod dials;
 mod direct;
 mod gossip;

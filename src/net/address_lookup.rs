@@ -214,6 +214,18 @@ mod tests {
         assert!(disco.resolve(k1.public()).is_none());
     }
 
+    #[tokio::test]
+    async fn the_address_lookup_keeps_1024_entries_at_most() {
+        let disco = GossipAddressLookup::new();
+        let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
+        for _ in 0..2000 {
+            let id = SecretKey::from_bytes(&rng.random()).public();
+            disco.add(EndpointAddr::new(id).with_ip_addr(SocketAddr::from(([10, 0, 0, 1], 1))));
+        }
+        let len = disco.endpoints.read().expect("poisoned").len();
+        assert!(len <= 1024, "{len}");
+    }
+
     /// A peer whose address keeps changing has its newest addresses kept, up to the cap.
     #[tokio::test]
     async fn changing_addresses_stay_capped() {
