@@ -47,6 +47,7 @@ mod retire;
 mod scheduling;
 mod shutdown;
 mod streams;
+mod walks;
 mod writes;
 
 struct ManualActorLoop {
