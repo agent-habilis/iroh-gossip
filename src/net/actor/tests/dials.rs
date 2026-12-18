@@ -654,3 +654,28 @@ async fn dial_for_a_peer_without_state_closes() -> Result {
         .std_context("the peer did not see the close")?;
     Ok(())
 }
+
+/// The dial for a Join fails, and then the peer opens a connection.
+#[tokio::test]
+#[traced_test]
+async fn a_join_whose_dial_failed_goes_out_when_the_peer_connects() -> Result {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect_back().await?;
+    let peer_id = pair.ep2.id();
+    let topic: TopicId = blake3::hash(b"failed dial").into();
+    let mut actor = t_actor().await?;
+    actor.handle_in_event(
+        InEvent::Command(topic, ProtoCommand::Join(vec![peer_id])),
+        Instant::now(),
+    );
+    actor.on_dial_failed(peer_id);
+    actor.add_connection(conn);
+    let (_, message) = timeout(Duration::from_secs(5), read_next_message(&peer_conn))
+        .await
+        .std_context("the Join did not go out")??;
+    assert!(
+        matches!(message, TopicMessage::Swarm(hyparview::Message::Join(_))),
+        "{message:?}"
+    );
+    Ok(())
+}
