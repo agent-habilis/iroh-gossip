@@ -346,6 +346,11 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
         self.swarm.wants_connection(peer)
     }
 
+    #[cfg(feature = "net")]
+    pub(crate) fn join_is_pending(&self, peer: &PI) -> bool {
+        self.swarm.join_is_pending(peer)
+    }
+
     /// Check if this topic has any active (connected) peers.
     #[cfg(any(test, feature = "experimental-proto-internals"))]
     pub fn has_active_peers(&self) -> bool {

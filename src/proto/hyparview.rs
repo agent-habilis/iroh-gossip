@@ -586,6 +586,12 @@ where
             || self.pending_joins.contains_key(peer)
     }
 
+    /// Returns whether a `Join` to `peer` still waits for its answer.
+    #[cfg(feature = "net")]
+    pub(crate) fn join_is_pending(&self, peer: &PI) -> bool {
+        self.pending_joins.contains_key(peer)
+    }
+
     fn handle_join(&mut self, peer: PI, io: &mut impl IO<PI>) {
         if self.left.contains(&peer) {
             self.pending_neighbor_requests.remove(&peer);

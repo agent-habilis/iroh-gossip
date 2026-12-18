@@ -284,6 +284,15 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
             .map(|(topic, _)| *topic)
     }
 
+    /// Returns the topics whose `Join` to `peer` still waits for its answer.
+    #[cfg(feature = "net")]
+    pub(crate) fn topics_joining<'a>(&'a self, peer: &'a PI) -> impl Iterator<Item = TopicId> + 'a {
+        self.states
+            .iter()
+            .filter(move |(_, state)| state.join_is_pending(peer))
+            .map(|(topic, _)| *topic)
+    }
+
     /// Returns the peers to which `topic` pushes its payloads.
     #[cfg(feature = "net")]
     pub(crate) fn eager_peers(&self, topic: &TopicId) -> impl Iterator<Item = &PI> {

@@ -403,7 +403,13 @@ impl Actor {
             .peers
             .entry(peer_id)
             .or_insert_with(|| PeerState::new(size));
+        // A failed dial dropped the queue, and with it a Join that waits for its answer.
+        let lost_queue = peer.queue.is_closed();
         let queue_lease = peer.handle_connection(side, conn.stable_id());
+        let lost_joins: Vec<TopicId> = match queue_lease {
+            Some(_) if lost_queue => self.proto.topics_joining(&peer_id).collect(),
+            _ => Vec::new(),
+        };
         let initial_topics: Vec<TopicId> = match queue_lease {
             Some(_) => self.proto.topics_wanting(&peer_id).collect(),
             None => Vec::new(),
@@ -441,6 +447,11 @@ impl Actor {
             }
             .instrument(error_span!("conn", peer = %peer_id.fmt_short())),
         );
+
+        for topic in lost_joins {
+            let join = InEvent::Command(topic, ProtoCommand::Join(vec![peer_id]));
+            self.handle_in_event(join, Instant::now());
+        }
     }
 
     fn log_failed_dial(&mut self, peer_id: EndpointId, err: &iroh::endpoint::ConnectError) {
