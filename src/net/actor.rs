@@ -8,7 +8,7 @@ use std::{
 use bytes::Bytes;
 use iroh::{
     endpoint::{Connection, ConnectionError},
-    Endpoint, EndpointAddr, EndpointId, PublicKey, Watcher,
+    Endpoint, EndpointAddr, EndpointId, PublicKey, RelayUrl, Watcher,
 };
 use n0_future::{
     task::JoinSet,
@@ -52,6 +52,26 @@ pub(super) struct ActorConfig {
     ///
     /// [`Builder::max_peer_streams`]: super::Builder::max_peer_streams
     pub(super) max_peer_streams: Option<u32>,
+    /// See [`Builder::accept_relay`].
+    ///
+    /// [`Builder::accept_relay`]: super::Builder::accept_relay
+    pub(super) accept_relay: RelayFilter,
+}
+
+/// Decides which relay URLs of other peers the address lookup takes.
+#[derive(Clone)]
+pub(super) struct RelayFilter(pub(super) Arc<dyn Fn(&RelayUrl) -> bool + Send + Sync>);
+
+impl Default for RelayFilter {
+    fn default() -> Self {
+        Self(Arc::new(|_| true))
+    }
+}
+
+impl std::fmt::Debug for RelayFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayFilter")
+    }
 }
 
 impl Default for ActorConfig {
@@ -61,6 +81,7 @@ impl Default for ActorConfig {
             alpn: ALPN.to_vec().into(),
             send_queue: Default::default(),
             max_peer_streams: None,
+            accept_relay: Default::default(),
         }
     }
 }
@@ -105,6 +126,7 @@ struct ActorState {
     send_queue_size: usize,
     /// See [`ActorConfig::max_peer_streams`].
     max_peer_streams: Option<u32>,
+    accept_relay: RelayFilter,
     /// Dial machine to connect to peers.
     dialer: Dialer,
     /// The log level of each failed dial.
@@ -135,6 +157,7 @@ impl Actor {
             alpn,
             send_queue,
             max_peer_streams,
+            accept_relay,
         } = config;
         let peer_id = endpoint.id();
         let proto = proto::State::new(
@@ -153,6 +176,7 @@ impl Actor {
             peers: Default::default(),
             send_queue_size,
             max_peer_streams,
+            accept_relay,
             dialer: Dialer::new(endpoint.clone(), alpn),
             dial_log: Default::default(),
             topics: Default::default(),
@@ -589,7 +613,12 @@ impl Actor {
             track_message(message.kind(), len, false, &self.metrics);
         }
         let may_affect_membership = event.may_affect_membership();
+        let sender = match &event {
+            InEvent::RecvMessage(from, _) => Some(*from),
+            _ => None,
+        };
         let mut io = ActorIO {
+            sender,
             state: &mut self.state,
             now,
             opened_queue: false,
@@ -643,6 +672,8 @@ fn track_message(kind: MessageKind, len: Option<usize>, sent: bool, metrics: &Me
 ///
 /// It sends to the peers and the topics, and sets the timers.
 struct ActorIO<'a> {
+    /// The peer that sent the message of the current event.
+    sender: Option<PublicKey>,
     state: &'a mut ActorState,
     now: Instant,
     /// Whether a send opened a closed queue.
@@ -742,11 +773,16 @@ impl IO<PublicKey> for ActorIO<'_> {
                 for addr in addr_info.direct_addresses {
                     endpoint_addr = endpoint_addr.with_ip_addr(addr);
                 }
-                if let Some(relay_url) = addr_info.relay_url {
+                let accept = &self.state.accept_relay.0;
+                if let Some(relay_url) = addr_info.relay_url.filter(|url| accept(url)) {
                     endpoint_addr = endpoint_addr.with_relay_url(relay_url);
                 }
 
-                self.state.address_lookup.add(endpoint_addr);
+                if self.sender == Some(endpoint_id) {
+                    self.state.address_lookup.add(endpoint_addr);
+                } else {
+                    self.state.address_lookup.add_from_other(endpoint_addr);
+                }
             }
         }
     }

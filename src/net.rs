@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
-    Endpoint, EndpointId, PublicKey,
+    Endpoint, EndpointId, PublicKey, RelayUrl,
 };
 use n0_error::e;
 use n0_future::task::{self, AbortOnDropHandle};
@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error_span, warn, Instrument};
 
 use self::{
-    actor::{Actor, ActorConfig},
+    actor::{Actor, ActorConfig, RelayFilter},
     address_lookup::GossipAddressLookup,
 };
 use crate::{
@@ -196,6 +196,17 @@ impl Builder {
     /// the endpoint, and all streams of a connection up to its `receive_window`.
     pub fn max_peer_streams(mut self, max: u32) -> Self {
         self.config.max_peer_streams = Some(max);
+        self
+    }
+
+    /// Sets which relay URLs of other peers the gossip address lookup takes.
+    ///
+    /// Peers name their relay in the membership messages. By default, gossip takes each one.
+    pub fn accept_relay(
+        mut self,
+        accept: impl Fn(&RelayUrl) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.config.accept_relay = RelayFilter(Arc::new(accept));
         self
     }
 

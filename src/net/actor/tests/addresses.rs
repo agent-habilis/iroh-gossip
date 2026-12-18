@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use iroh::{address_lookup::AddressLookup, EndpointId, TransportAddr};
+use iroh::{address_lookup::AddressLookup, EndpointId, RelayUrl, TransportAddr};
 use n0_future::StreamExt;
 
 use super::*;
@@ -76,6 +76,42 @@ async fn data_a_peer_sends_for_itself_replaces_its_address_entry() -> Result {
         receive(&mut actor, topic, peer(1), join);
     }
     assert_eq!(addresses(&actor, peer(1)).await, [TransportAddr::Ip(ip(2))]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_walk_does_not_change_an_entry_that_the_peer_made() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let mut actor = actor_on(topic).await?;
+    // The protocol holds no data for the peer, the address lookup still does.
+    let own = EndpointAddr::new(peer(1)).with_ip_addr(ip(1));
+    actor.state.address_lookup.add(own);
+    let walk = hyparview::Message::test_forward_join(peer(1), data([2]));
+    receive(&mut actor, topic, peer(2), walk);
+    assert_eq!(addresses(&actor, peer(1)).await, [TransportAddr::Ip(ip(1))]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_relay_url_that_the_filter_refuses_is_not_stored() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let mut actor = actor_on(topic).await?;
+    let refused: RelayUrl = "https://refused.example".parse()?;
+    let taken = refused.clone();
+    actor.state.accept_relay = RelayFilter(Arc::new(move |url| *url != taken));
+    let named = encode_peer_data(&AddrInfo {
+        relay_url: Some(refused),
+        direct_addresses: [ip(1)].into(),
+    });
+    receive(
+        &mut actor,
+        topic,
+        peer(1),
+        hyparview::Message::Join(Some(named)),
+    );
+    assert_eq!(addresses(&actor, peer(1)).await, [TransportAddr::Ip(ip(1))]);
     Ok(())
 }
 

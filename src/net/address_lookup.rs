@@ -2,14 +2,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use iroh::{
     address_lookup::{self, AddressLookup, EndpointData, EndpointInfo},
-    EndpointAddr, RelayUrl,
+    EndpointAddr, RelayUrl, TransportAddr,
 };
 use iroh_base::EndpointId;
 use n0_future::{
@@ -22,11 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::PeerData;
 
-/// The most addresses we keep for an endpoint.
-///
-/// Every update adds the addresses that it carries, so without a cap, a peer
-/// whose addresses keep changing grows its entry without limit.
-const MAX_ADDRS: usize = 32;
+/// The most IP addresses we keep for an endpoint. A host with several interfaces has about 10.
+const MAX_IP_ADDRS: usize = 16;
+
+/// The most endpoints we keep addresses for. The views of 1 topic hold 35 peers by default.
+const MAX_ENDPOINTS: usize = 1024;
 
 struct RetentionOpts {
     /// How long to keep received endpoint info records alive before pruning them
@@ -60,6 +60,8 @@ type NodeMap = Arc<RwLock<BTreeMap<EndpointId, StoredEndpointInfo>>>;
 struct StoredEndpointInfo {
     data: EndpointData,
     last_updated: SystemTime,
+    /// Whether the endpoint itself sent the data.
+    from_itself: bool,
 }
 
 impl Default for GossipAddressLookup {
@@ -101,25 +103,90 @@ impl GossipAddressLookup {
         }
     }
 
-    /// Augments endpoint addressing information for the given endpoint ID.
-    ///
-    /// The provided addresses come first, then the ones already stored, up to
-    /// [`MAX_ADDRS`]. The user data is overwritten.
+    /// Replaces the addresses of an endpoint with the ones that the endpoint itself sent.
     pub(super) fn add(&self, endpoint_info: impl Into<EndpointInfo>) {
-        let last_updated = SystemTime::now();
-        let EndpointInfo { endpoint_id, data } = endpoint_info.into();
+        self.insert(endpoint_info.into(), true);
+    }
+
+    /// Takes addresses of an endpoint that another peer passed on. They only fill a gap.
+    pub(super) fn add_from_other(&self, endpoint_info: impl Into<EndpointInfo>) {
+        self.insert(endpoint_info.into(), false);
+    }
+
+    /// Keeps at most [`MAX_ENDPOINTS`] entries. When full, the oldest entry that another peer
+    /// passed on goes first, and such data never pushes out what an endpoint sent itself.
+    fn insert(&self, EndpointInfo { endpoint_id, data }: EndpointInfo, from_itself: bool) {
+        let relay = data.relay_urls().next().cloned().map(TransportAddr::Relay);
+        let ips = addrs_to_keep(data.ip_addrs().copied());
+        let addrs: Vec<_> = relay
+            .into_iter()
+            .chain(ips.into_iter().map(TransportAddr::Ip))
+            .collect();
+        let mut kept = EndpointData::new(addrs);
+        kept.set_user_data(data.user_data().cloned());
+        let entry = StoredEndpointInfo {
+            data: kept,
+            last_updated: SystemTime::now(),
+            from_itself,
+        };
         let mut guard = self.endpoints.write().expect("poisoned");
-        let stored = guard
-            .entry(endpoint_id)
-            .or_insert_with(|| StoredEndpointInfo {
-                data: EndpointData::default(),
-                last_updated,
-            });
-        // `EndpointData::new` drops the duplicates.
-        let addrs = data.addrs().chain(stored.data.addrs());
-        stored.data = EndpointData::new(addrs.take(MAX_ADDRS).cloned().collect());
-        stored.data.set_user_data(data.user_data().cloned());
-        stored.last_updated = last_updated;
+        if let Some(stored) = guard.get_mut(&endpoint_id) {
+            if from_itself {
+                *stored = entry;
+            } else if stored.data == entry.data {
+                stored.last_updated = entry.last_updated;
+            }
+            return;
+        }
+        if !from_itself && entry.data.addrs().next().is_none() {
+            return;
+        }
+        if guard.len() >= MAX_ENDPOINTS {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, stored)| (stored.from_itself, stored.last_updated))
+                .map(|(id, stored)| (*id, stored.from_itself));
+            if let Some((id, oldest_from_itself)) = oldest {
+                if oldest_from_itself && !from_itself {
+                    return;
+                }
+                guard.remove(&id);
+            }
+        }
+        guard.insert(endpoint_id, entry);
+    }
+}
+
+/// Picks at most [`MAX_IP_ADDRS`] addresses: 1 of each kind in turn, so that many addresses of 1
+/// kind, as of container bridges, leave room for the others. A peer sends a set, which has no order.
+fn addrs_to_keep(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = [0usize; 8];
+    let mut ranked: Vec<_> = addrs
+        .map(|addr| {
+            let kind = addr_kind(addr.ip());
+            seen[kind] += 1;
+            ((seen[kind], kind), addr)
+        })
+        .collect();
+    ranked.sort();
+    let kept = ranked.into_iter().take(MAX_IP_ADDRS);
+    kept.map(|(_, addr)| addr).collect()
+}
+
+/// The kind of an address, the most useful first.
+fn addr_kind(ip: IpAddr) -> usize {
+    match ip {
+        IpAddr::V4(ip) => match ip.octets() {
+            [192, 168, ..] => 2,
+            [10, ..] => 3,
+            [172, 16..=31, ..] => 4,
+            [100, 64..=127, ..] => 5,
+            [127, ..] | [169, 254, ..] => 7,
+            _ => 0,
+        },
+        IpAddr::V6(ip) if ip.segments()[0] & 0xfe00 == 0xfc00 => 6,
+        IpAddr::V6(ip) if ip.is_loopback() || ip.segments()[0] & 0xffc0 == 0xfe80 => 7,
+        IpAddr::V6(_) => 1,
     }
 }
 
@@ -177,11 +244,11 @@ pub(super) fn decode_peer_data(peer_data: &PeerData) -> Result<AddrInfo, postcar
 mod tests {
     use std::{net::SocketAddr, time::Duration};
 
-    use iroh::{address_lookup::AddressLookup, EndpointAddr, SecretKey};
+    use iroh::{address_lookup::AddressLookup, EndpointAddr, SecretKey, TransportAddr};
     use n0_future::StreamExt;
     use rand::{RngExt, SeedableRng};
 
-    use super::{GossipAddressLookup, RetentionOpts, MAX_ADDRS};
+    use super::{GossipAddressLookup, RetentionOpts, MAX_IP_ADDRS};
 
     #[tokio::test]
     async fn test_retention() {
@@ -215,6 +282,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_lookup_keeps_what_an_endpoint_sent_itself() {
+        let disco = GossipAddressLookup::new();
+        let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
+        let mut new_addr = || {
+            let id = SecretKey::from_bytes(&rng.random()).public();
+            EndpointAddr::new(id).with_ip_addr(SocketAddr::from(([10, 0, 0, 1], 1)))
+        };
+        let own = new_addr();
+        disco.add(own.clone());
+        let mut last = own.id;
+        for _ in 0..2000 {
+            let other = new_addr();
+            last = other.id;
+            disco.add_from_other(other);
+        }
+        assert!(disco.resolve(own.id).is_some(), "the own data went out");
+        assert!(disco.resolve(last).is_some(), "no room for new data");
+    }
+
+    #[tokio::test]
+    async fn data_from_others_never_pushes_out_own_data() {
+        let disco = GossipAddressLookup::new();
+        let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
+        let mut new_addr = || {
+            let id = SecretKey::from_bytes(&rng.random()).public();
+            EndpointAddr::new(id).with_ip_addr(SocketAddr::from(([10, 0, 0, 1], 1)))
+        };
+        for _ in 0..1024 {
+            disco.add(new_addr());
+        }
+        let other = new_addr();
+        disco.add_from_other(other.clone());
+        assert!(disco.resolve(other.id).is_none());
+    }
+
+    #[tokio::test]
     async fn the_address_lookup_keeps_1024_entries_at_most() {
         let disco = GossipAddressLookup::new();
         let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
@@ -233,13 +336,39 @@ mod tests {
         let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let id = SecretKey::from_bytes(&rng.random()).public();
         let addr = |port| SocketAddr::from(([10, 0, 0, 1], port));
-        for port in 0..1000 {
-            disco.add(EndpointAddr::new(id).with_ip_addr(addr(port)));
-        }
+        let stored = || -> Vec<SocketAddr> {
+            let endpoints = disco.endpoints.read().expect("poisoned");
+            endpoints[&id].data.ip_addrs().copied().collect()
+        };
+        let many = (0..1000).map(|port| TransportAddr::Ip(addr(port)));
+        disco.add(EndpointAddr::from_parts(id, many));
+        assert_eq!(stored().len(), MAX_IP_ADDRS);
+        disco.add(EndpointAddr::new(id).with_ip_addr(addr(2000)));
+        assert_eq!(stored(), [addr(2000)], "the new data replaces the old");
+    }
 
+    #[tokio::test]
+    async fn many_bridge_addresses_leave_room_for_the_others() {
+        let disco = GossipAddressLookup::new();
+        let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
+        let id = SecretKey::from_bytes(&rng.random()).public();
+        let others: [SocketAddr; 4] = [
+            "203.0.113.7:1".parse().expect("public"),
+            "[2001:db8::7]:1".parse().expect("public"),
+            "192.168.1.7:1".parse().expect("lan"),
+            "100.64.0.7:1".parse().expect("vpn"),
+        ];
+        let bridges = (17..=31)
+            .chain(16..17)
+            .map(|net| SocketAddr::from(([172, net, 0, 1], 1)));
+        let bridges = bridges.chain((0..20).map(|net| SocketAddr::from(([10, net, 0, 1], 1))));
+        let addrs = bridges.chain(others).map(TransportAddr::Ip);
+        disco.add(EndpointAddr::from_parts(id, addrs));
         let endpoints = disco.endpoints.read().expect("poisoned");
-        let ip_addrs: Vec<_> = endpoints[&id].data.ip_addrs().copied().collect();
-        assert_eq!(ip_addrs.len(), MAX_ADDRS);
-        assert_eq!(ip_addrs[0], addr(999), "the newest address comes first");
+        let kept: Vec<_> = endpoints[&id].data.ip_addrs().copied().collect();
+        assert_eq!(kept.len(), MAX_IP_ADDRS);
+        for other in others {
+            assert!(kept.contains(&other), "{other} is not in {kept:?}");
+        }
     }
 }

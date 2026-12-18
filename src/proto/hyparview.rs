@@ -42,6 +42,9 @@ const INITIAL_SHUFFLE_INTERVAL: Duration = Duration::from_secs(1);
 /// it calls "random promotion", every 5s.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The most peers for which we keep the data that others pass on.
+const MAX_PEER_DATA: usize = 1024;
+
 /// Delay before the one retry of a Join requested by the caller.
 ///
 /// Allow time for a first dial and the reply, including over a relay.
@@ -405,6 +408,8 @@ pub struct State<PI, RG = ThreadRng> {
     next_join: u64,
     /// The opaque user peer data we received for other peers
     peer_data: HashMap<PI, PeerData>,
+    /// The peer that sent the message of the current event.
+    sender: Option<PI>,
     /// List of peers that are disconnecting, but which we want to keep in the passive set once the connection closes
     alive_disconnect_peers: HashSet<PI>,
     /// Passive peers that refused our neighbor request because their active view was full.
@@ -455,6 +460,7 @@ where
             pending_joins: Default::default(),
             next_join: 0,
             peer_data: Default::default(),
+            sender: None,
             alive_disconnect_peers: Default::default(),
             refused: Default::default(),
             uncounted: Default::default(),
@@ -464,6 +470,10 @@ where
     }
 
     pub fn handle(&mut self, event: InEvent<PI>, io: &mut impl IO<PI>) {
+        self.sender = match &event {
+            InEvent::RecvMessage(from, _) => Some(*from),
+            _ => None,
+        };
         match event {
             InEvent::RecvMessage(from, message) => self.handle_message(from, message, io),
             InEvent::TimerExpired(timer) => match timer {
@@ -889,13 +899,20 @@ where
         if peer_info.id == self.me {
             return;
         }
-        if let Some(data) = peer_info.data {
-            if self.peer_data.get(&peer_info.id) == Some(&data) {
-                return;
-            }
-            if !data.as_bytes().is_empty() {
-                io.peer_data(peer_info.id, data.clone());
-            }
+        let Some(data) = peer_info.data else {
+            return;
+        };
+        // Data that another peer passes on only fills a gap: only the peer itself changes it.
+        let from_itself = self.sender == Some(peer_info.id);
+        let stored = self.peer_data.get(&peer_info.id);
+        let is_new = stored.is_none();
+        if stored == Some(&data) || !from_itself && (!is_new || data.as_bytes().is_empty()) {
+            return;
+        }
+        if !data.as_bytes().is_empty() {
+            io.peer_data(peer_info.id, data.clone());
+        }
+        if from_itself || !is_new || self.peer_data.len() < MAX_PEER_DATA {
             self.peer_data.insert(peer_info.id, data);
         }
     }
