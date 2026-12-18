@@ -1,7 +1,7 @@
 //! The actor that owns the protocol state and drives the connections.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -34,7 +34,7 @@ use super::{
 use crate::{
     api::Command,
     metrics::Metrics,
-    proto::{self, state::MessageKind, util::TimerMap, PeerData, Scope, TopicId, IO},
+    proto::{self, hyparview, state::MessageKind, util::TimerMap, PeerData, Scope, TopicId, IO},
 };
 
 #[cfg(test)]
@@ -118,6 +118,9 @@ pub(super) struct Actor {
     metrics: Arc<Metrics>,
 }
 
+/// The most dials that run at once for peers that the walks of others name.
+const MAX_WALK_DIALS: usize = 64;
+
 /// The state of the actor that the protocol reads and changes through [`ActorIO`].
 struct ActorState {
     /// Map of peers to their state.
@@ -127,6 +130,8 @@ struct ActorState {
     /// See [`ActorConfig::max_peer_streams`].
     max_peer_streams: Option<u32>,
     accept_relay: RelayFilter,
+    /// The peers that the walks of others made us dial, see [`MAX_WALK_DIALS`].
+    walk_dials: HashSet<EndpointId>,
     /// Dial machine to connect to peers.
     dialer: Dialer,
     /// The log level of each failed dial.
@@ -177,6 +182,7 @@ impl Actor {
             send_queue_size,
             max_peer_streams,
             accept_relay,
+            walk_dials: Default::default(),
             dialer: Dialer::new(endpoint.clone(), alpn),
             dial_log: Default::default(),
             topics: Default::default(),
@@ -628,8 +634,18 @@ impl Actor {
             InEvent::RecvMessage(from, _) => Some(*from),
             _ => None,
         };
+        let walk_from = match &event {
+            InEvent::RecvMessage(from, message) => match message.message {
+                proto::topic::Message::Swarm(
+                    hyparview::Message::ForwardJoin(_) | hyparview::Message::Shuffle(_),
+                ) => Some(*from),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut io = ActorIO {
             sender,
+            walk_from,
             state: &mut self.state,
             now,
             opened_queue: false,
@@ -683,6 +699,8 @@ fn track_message(kind: MessageKind, len: Option<usize>, sent: bool, metrics: &Me
 ///
 /// It sends to the peers and the topics, and sets the timers.
 struct ActorIO<'a> {
+    /// The sender of the walk that the current event carries.
+    walk_from: Option<PublicKey>,
     /// The peer that sent the message of the current event.
     sender: Option<PublicKey>,
     state: &'a mut ActorState,
@@ -701,6 +719,30 @@ impl IO<PublicKey> for ActorIO<'_> {
         trace!(peer = %peer_id.fmt_short(), ?message, "send");
         if state.overflowed_peers.contains(&peer_id) {
             return None;
+        }
+        // A walk makes us send to a peer that another one names. A new dial for it takes a slot.
+        let needs_dial = self.walk_from.is_some_and(|from| from != peer_id)
+            && !state.dialer.is_dialing(peer_id)
+            && state
+                .peers
+                .get(&peer_id)
+                .is_none_or(|peer| peer.writer.is_none());
+        if needs_dial {
+            state.walk_dials.retain(|id| state.dialer.is_dialing(*id));
+            if state.walk_dials.len() >= MAX_WALK_DIALS {
+                state.overflowed_peers.push(peer_id);
+                // A neighbor request waits for an answer: tell the protocol that none comes.
+                if matches!(
+                    message.message,
+                    proto::topic::Message::Swarm(hyparview::Message::Neighbor(_))
+                ) {
+                    state
+                        .follow_ups
+                        .push_back(InEvent::PeerDisconnected(peer_id));
+                }
+                return None;
+            }
+            state.walk_dials.insert(peer_id);
         }
         let size = state.send_queue_size;
         let peer = state
