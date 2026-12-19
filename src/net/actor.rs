@@ -10,6 +10,7 @@ use iroh::{
     endpoint::{Connection, ConnectionError},
     Endpoint, EndpointAddr, EndpointId, PublicKey, RelayUrl, Watcher,
 };
+use n0_error::e;
 use n0_future::{
     task::JoinSet,
     time::{self, Duration, Instant, Interval, MissedTickBehavior},
@@ -33,6 +34,7 @@ use super::{
 };
 use crate::{
     api::Command,
+    error::Error,
     metrics::Metrics,
     proto::{self, hyparview, state::MessageKind, util::TimerMap, PeerData, Scope, TopicId, IO},
 };
@@ -554,9 +556,19 @@ impl Actor {
     /// Registers the topic of a join, and starts the join.
     fn on_join(&mut self, join: Join, now: Instant) {
         trace!(?join, "handle join");
+        // The mode of a topic stays while the node has the topic.
+        if let Some(mode) = self.proto.state(&join.topic_id).map(|s| s.is_lazy_only()) {
+            if mode != join.lazy_only {
+                join.registered
+                    .send(Err(e!(Error::TopicMode { lazy_only: mode })))
+                    .ok();
+                return;
+            }
+        }
         let Join {
             topic_id,
             bootstrap,
+            lazy_only,
             events_tx,
             commands_rx,
             registered,
@@ -578,15 +590,15 @@ impl Actor {
         self.command_rx.insert(topic_id, commands_rx);
         *command_receivers += 1;
 
-        self.handle_in_event(
-            InEvent::Command(
-                topic_id,
-                ProtoCommand::Join(bootstrap.into_iter().collect()),
-            ),
-            now,
-        );
+        let bootstrap = bootstrap.into_iter().collect();
+        let join = if lazy_only {
+            ProtoCommand::JoinLazyOnly(bootstrap)
+        } else {
+            ProtoCommand::Join(bootstrap)
+        };
+        self.handle_in_event(InEvent::Command(topic_id, join), now);
         // The caller may be gone already.
-        registered.send(()).ok();
+        registered.send(Ok(())).ok();
     }
 
     fn handle_in_event(&mut self, event: InEvent, now: Instant) {

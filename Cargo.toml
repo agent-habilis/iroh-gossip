@@ -146,6 +146,11 @@ path = "tests/late_relay_neighbor.rs"
 required-features = ["net"]
 
 [[test]]
+name = "lazy_only"
+path = "tests/lazy_only.rs"
+required-features = ["net"]
+
+[[test]]
 name = "paper"
 path = "tests/paper.rs"
 required-features = ["test-utils"]

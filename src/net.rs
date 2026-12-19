@@ -87,10 +87,12 @@ enum ToActor {
 struct Join {
     topic_id: TopicId,
     bootstrap: BTreeSet<EndpointId>,
+    lazy_only: bool,
     events_tx: mpsc::Sender<Event>,
     commands_rx: mpsc::Receiver<Command>,
-    /// The actor answers once it registered the topic and applied the join.
-    registered: oneshot::Sender<()>,
+    /// The actor answers once it registered the topic and applied the join. It answers with an
+    /// error if the node has the topic with another mode.
+    registered: oneshot::Sender<Result<(), Error>>,
 }
 
 #[derive(Debug)]
@@ -343,7 +345,8 @@ impl Gossip {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] if the gossip actor stopped.
+    /// Returns [`Error::Closed`] if the gossip actor stopped, and [`Error::TopicMode`] if the
+    /// node has the topic with another [`JoinOptions::lazy_only`] already.
     pub async fn subscribe_with_opts(
         &self,
         topic_id: TopicId,
@@ -357,17 +360,19 @@ impl Gossip {
             .send(ToActor::Join(Join {
                 topic_id,
                 bootstrap: opts.bootstrap,
+                lazy_only: opts.lazy_only,
                 events_tx,
                 commands_rx,
                 registered: registered_tx,
             }))
             .await
             .map_err(|_| e!(Error::Closed))?;
-        registered_rx.await.map_err(|_| e!(Error::Closed))?;
+        registered_rx.await.map_err(|_| e!(Error::Closed))??;
         Ok(GossipTopic::new(
             commands_tx,
             events_rx,
             self.inner.max_content,
+            opts.lazy_only,
         ))
     }
 

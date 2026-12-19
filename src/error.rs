@@ -26,4 +26,19 @@ pub enum Error {
         /// The largest content that a broadcast takes.
         max_content: usize,
     },
+    /// The topic is lazy-only: it takes no broadcast, see [`JoinOptions::lazy_only`].
+    ///
+    /// [`JoinOptions::lazy_only`]: crate::JoinOptions::lazy_only
+    #[error("a lazy-only topic takes no broadcast")]
+    LazyOnlyBroadcast,
+    /// The node has the topic with another mode already, see [`JoinOptions::lazy_only`].
+    ///
+    /// Drop all handles of the topic, then subscribe again to change the mode.
+    ///
+    /// [`JoinOptions::lazy_only`]: crate::JoinOptions::lazy_only
+    #[error("the topic is open with lazy_only = {lazy_only}")]
+    TopicMode {
+        /// The mode of the topic that the node has.
+        lazy_only: bool,
+    },
 }

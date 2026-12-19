@@ -37,13 +37,16 @@ const TOPIC_EVENTS_DEFAULT_CAP: usize = 2048;
 pub struct GossipSender {
     sender: mpsc::Sender<Command>,
     max_content: usize,
+    /// Whether the topic is lazy-only: it takes no broadcast.
+    lazy_only: bool,
 }
 
 impl GossipSender {
-    pub(crate) fn new(sender: mpsc::Sender<Command>, max_content: usize) -> Self {
+    pub(crate) fn new(sender: mpsc::Sender<Command>, max_content: usize, lazy_only: bool) -> Self {
         Self {
             sender,
             max_content,
+            lazy_only,
         }
     }
 
@@ -57,8 +60,11 @@ impl GossipSender {
         self.max_content
     }
 
-    /// Returns an error if the message content is over the limit.
-    fn check_size(&self, message: &Bytes) -> Result<(), Error> {
+    /// Returns an error if the topic takes no broadcast, or the content is over the limit.
+    fn check_broadcast(&self, message: &Bytes) -> Result<(), Error> {
+        if self.lazy_only {
+            return Err(e!(Error::LazyOnlyBroadcast));
+        }
         if message.len() > self.max_content {
             return Err(e!(Error::TooLarge {
                 size: message.len(),
@@ -81,11 +87,12 @@ impl GossipSender {
     /// # Errors
     ///
     /// Returns [`Error::TooLarge`] if the content is over [`Self::max_content_size`],
+    /// [`Error::LazyOnlyBroadcast`] if the topic is lazy-only,
     /// and [`Error::Closed`] if the gossip actor stopped.
     ///
     /// [`BroadcastConfig::message_id_retention`]: crate::BroadcastConfig::message_id_retention
     pub async fn broadcast(&self, message: Bytes) -> Result<(), Error> {
-        self.check_size(&message)?;
+        self.check_broadcast(&message)?;
         self.send(Command::Broadcast(message)).await?;
         Ok(())
     }
@@ -97,9 +104,10 @@ impl GossipSender {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TooLarge`] and [`Error::Closed`] as [`Self::broadcast`] does.
+    /// Returns [`Error::TooLarge`], [`Error::LazyOnlyBroadcast`] and [`Error::Closed`] as
+    /// [`Self::broadcast`] does.
     pub async fn broadcast_neighbors(&self, message: Bytes) -> Result<(), Error> {
-        self.check_size(&message)?;
+        self.check_broadcast(&message)?;
         self.send(Command::BroadcastNeighbors(message)).await?;
         Ok(())
     }
@@ -186,8 +194,9 @@ impl GossipTopic {
         sender: mpsc::Sender<Command>,
         receiver: mpsc::Receiver<Event>,
         max_content: usize,
+        lazy_only: bool,
     ) -> Self {
-        let sender = GossipSender::new(sender, max_content);
+        let sender = GossipSender::new(sender, max_content, lazy_only);
         Self {
             sender,
             receiver: GossipReceiver::new(receiver),
@@ -210,7 +219,8 @@ impl GossipTopic {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TooLarge`] and [`Error::Closed`] as [`GossipSender::broadcast`] does.
+    /// Returns [`Error::TooLarge`], [`Error::LazyOnlyBroadcast`] and [`Error::Closed`] as
+    /// [`GossipSender::broadcast`] does.
     pub async fn broadcast(&mut self, message: Bytes) -> Result<(), Error> {
         self.sender.broadcast(message).await
     }
@@ -219,7 +229,8 @@ impl GossipTopic {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::TooLarge`] and [`Error::Closed`] as [`GossipSender::broadcast`] does.
+    /// Returns [`Error::TooLarge`], [`Error::LazyOnlyBroadcast`] and [`Error::Closed`] as
+    /// [`GossipSender::broadcast`] does.
     pub async fn broadcast_neighbors(&mut self, message: Bytes) -> Result<(), Error> {
         self.sender.broadcast_neighbors(message).await
     }
@@ -437,6 +448,22 @@ pub struct JoinOptions {
     /// After a `Lagged`, the neighbors that [`GossipReceiver::neighbors`] reports can be wrong.
     /// If you need the exact state, subscribe again.
     pub subscription_capacity: usize,
+    /// Whether the node asks for no message body on this topic. The default is false.
+    ///
+    /// The node stays in the membership of the swarm: it is introduced to joiners, it gets
+    /// neighbor events, and it takes part in the healing of the membership. Each neighbor puts
+    /// it in its lazy set, so no neighbor pushes a message body to it. The node delivers no
+    /// message, repairs no message, forwards none, and takes no broadcast: a broadcast returns
+    /// [`Error::LazyOnlyBroadcast`].
+    ///
+    /// Use it for few nodes of a topic, for example 1 rendezvous node that watches the joiners.
+    /// A lazy-only node takes a slot of the active view of each neighbor, and no message goes
+    /// through it. Many lazy-only nodes make the views of the other nodes smaller for the
+    /// messages. A neighbor cannot tell that a peer is lazy-only until the peer sends its `Prune`.
+    ///
+    /// A topic has 1 mode on a node. If the node has the topic with the other mode already, the
+    /// subscription returns [`Error::TopicMode`].
+    pub lazy_only: bool,
 }
 
 impl Default for JoinOptions {
@@ -452,7 +479,14 @@ impl JoinOptions {
         Self {
             bootstrap: endpoints.into_iter().collect(),
             subscription_capacity: TOPIC_EVENTS_DEFAULT_CAP,
+            lazy_only: false,
         }
+    }
+
+    /// Sets whether the node asks for no message body, see [`Self::lazy_only`].
+    pub fn with_lazy_only(mut self, lazy_only: bool) -> Self {
+        self.lazy_only = lazy_only;
+        self
     }
 
     /// Sets the number of events that a subscription buffers, see [`Self::subscription_capacity`].
