@@ -337,15 +337,21 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
         match event {
             InEventMapped::TopicEvent(topic, event) => {
                 // when receiving a join command, initialize state if it doesn't exist
-                if matches!(&event, topic::InEvent::Command(Command::Join(_peers))) {
+                if matches!(
+                    &event,
+                    topic::InEvent::Command(Command::Join(_) | Command::JoinLazyOnly(_))
+                ) {
                     if let hash_map::Entry::Vacant(e) = self.states.entry(topic) {
                         self.next_instance += 1;
                         self.instances.insert(topic, self.next_instance);
-                        e.insert(topic::State::with_rng(
+                        let lazy_only =
+                            matches!(&event, topic::InEvent::Command(Command::JoinLazyOnly(_)));
+                        e.insert(topic::State::with_rng_and_lazy_only(
                             self.me,
                             Some(self.me_data.clone()),
                             self.config.clone(),
                             R::from_rng(&mut self.rng),
+                            lazy_only,
                         ));
                     }
                 }
@@ -731,5 +737,24 @@ pub(crate) mod tests {
         assert!(InEvent::<u32>::Command(topic, Command::Quit).may_affect_membership());
         let broadcast = Command::Broadcast(bytes::Bytes::from_static(b"x"), plumtree::Scope::Swarm);
         assert!(!InEvent::<u32>::Command(topic, broadcast).may_affect_membership());
+    }
+
+    /// The command that creates a topic sets its mode, and a later command does not change it.
+    #[test]
+    fn the_command_that_creates_a_topic_sets_its_mode() {
+        let mut state = new_state(0);
+        let (lazy, plain): (TopicId, TopicId) = ([1u8; 32].into(), [2u8; 32].into());
+        handle(
+            &mut state,
+            InEvent::Command(lazy, Command::JoinLazyOnly(vec![])),
+        );
+        handle(&mut state, InEvent::Command(plain, Command::Join(vec![])));
+        handle(&mut state, InEvent::Command(lazy, Command::Join(vec![])));
+        handle(
+            &mut state,
+            InEvent::Command(plain, Command::JoinLazyOnly(vec![])),
+        );
+        assert!(state.state(&lazy).expect("topic exists").is_lazy_only());
+        assert!(!state.state(&plain).expect("topic exists").is_lazy_only());
     }
 }

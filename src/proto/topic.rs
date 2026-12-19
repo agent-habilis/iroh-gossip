@@ -182,6 +182,16 @@ pub enum Command<PI> {
     /// If the list of peers is empty, will prepare the state and accept incoming join requests,
     /// but only become operational after the first join request by another peer.
     Join(Vec<PI>),
+    /// Join this topic as [`Command::Join`] does, and ask the peers for no message body.
+    ///
+    /// The node keeps its place in the membership layer: it is introduced to joiners, it gets
+    /// neighbor events, and it takes part in the healing of the membership. Each neighbor puts
+    /// it in its lazy set, so it gets no message body. It does not repair messages and it does
+    /// not broadcast: a [`Command::Broadcast`] is dropped.
+    ///
+    /// The command that creates the topic state sets the mode, and the mode stays. On a topic
+    /// that exists, this command does the same as [`Command::Join`].
+    JoinLazyOnly(Vec<PI>),
     /// Ask peers to be neighbors, with low priority. It does nothing before a
     /// [`Command::Join`].
     Neighbor(Vec<PI>),
@@ -238,18 +248,40 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
     ///
     /// Panics if [`Config::max_message_size`] is below [`MIN_MAX_MESSAGE_SIZE`].
     pub fn with_rng(me: PI, me_data: Option<PeerData>, config: Config, rng: R) -> Self {
+        Self::with_rng_and_lazy_only(me, me_data, config, rng, false)
+    }
+
+    /// Initialize the local state with a custom random number generator. A `lazy_only` node asks
+    /// for no message body, see [`Command::JoinLazyOnly`].
+    ///
+    /// ## Panics
+    ///
+    /// Panics if [`Config::max_message_size`] is below [`MIN_MAX_MESSAGE_SIZE`].
+    pub fn with_rng_and_lazy_only(
+        me: PI,
+        me_data: Option<PeerData>,
+        config: Config,
+        rng: R,
+        lazy_only: bool,
+    ) -> Self {
         assert!(
             config.max_message_size >= MIN_MAX_MESSAGE_SIZE,
             "max_message_size must be at least {MIN_MAX_MESSAGE_SIZE}"
         );
         Self {
             swarm: hyparview::State::new(me, me_data, config.membership, rng),
-            gossip: plumtree::State::new(
+            gossip: plumtree::State::with_lazy_only(
                 me,
                 config.broadcast,
                 max_plumtree_size(config.max_message_size),
+                lazy_only,
             ),
         }
+    }
+
+    /// Returns whether this node asks for no message body, see [`Command::JoinLazyOnly`].
+    pub fn is_lazy_only(&self) -> bool {
+        self.gossip.is_lazy_only()
     }
 
     /// Handles an incoming event, and puts what it does into `io`.
@@ -264,6 +296,11 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
         match event {
             InEvent::Command(command) => match command {
                 Command::Join(peers) => {
+                    for peer in peers {
+                        swarm.handle(SwarmIn::RequestJoin(peer), &mut io);
+                    }
+                }
+                Command::JoinLazyOnly(peers) => {
                     for peer in peers {
                         swarm.handle(SwarmIn::RequestJoin(peer), &mut io);
                     }
@@ -366,7 +403,13 @@ struct SwarmIO<'a, PI, E> {
 
 impl<PI: PeerIdentity, E: IO<PI>> IO<PI> for SwarmIO<'_, PI, E> {
     fn send(&mut self, peer: PI, message: impl Into<Message<PI>>) -> Option<Message<PI>> {
-        self.io.send(peer, message)
+        let message = message.into();
+        let completes_link = matches!(&message, Message::Swarm(hyparview::Message::Neighbor(_)));
+        let dropped = self.io.send(peer, message);
+        if completes_link {
+            self.gossip.on_neighbor_message_sent(peer, self.io);
+        }
+        dropped
     }
 
     fn emit(&mut self, event: Event<PI>) {
@@ -454,5 +497,439 @@ pub(crate) mod tests {
         let limit = plumtree::max_gossip_size(content.len(), Scope::Swarm) + 2;
         assert!(goes_out(limit));
         assert!(!goes_out(limit - 1));
+    }
+}
+
+/// Tests of a node that asks for no message body, with every message delivered by hand.
+#[cfg(test)]
+mod lazy_only_tests {
+    use std::collections::BTreeMap;
+
+    use rand::{rngs::ChaCha12Rng, SeedableRng};
+
+    use super::{tests::OutEvent, *};
+
+    type Node = State<u32, ChaCha12Rng>;
+
+    /// The node that asks for no body.
+    const LAZY: u32 = 2;
+
+    /// A mesh of nodes. Node `i` is at index `i`. Only the timers of the broadcast layer fire,
+    /// and only when a test says so.
+    struct Mesh {
+        nodes: Vec<Node>,
+        queue: VecDeque<(u32, u32, Message<u32>)>,
+        timers: Vec<(u32, plumtree::Timer)>,
+        /// The bodies on the wire, per sender and receiver.
+        bodies: BTreeMap<(u32, u32), usize>,
+        /// The `Prune` messages on the wire, per sender and receiver.
+        prunes: BTreeMap<(u32, u32), usize>,
+        grafts: usize,
+        /// The announcements on the wire, per sender and receiver.
+        ihaves: BTreeMap<(u32, u32), usize>,
+        /// The messages that each node handed to its application.
+        delivered: BTreeMap<u32, usize>,
+        lifo: bool,
+    }
+
+    impl Mesh {
+        /// A mesh of `size` nodes. If `lazy` is true, node `LAZY` asks for no body.
+        fn new(size: u32, lifo: bool, lazy: bool) -> Self {
+            let nodes = (0..size)
+                .map(|id| {
+                    let rng = ChaCha12Rng::seed_from_u64(u64::from(id));
+                    let lazy_only = lazy && id == LAZY;
+                    State::with_rng_and_lazy_only(id, None, Config::default(), rng, lazy_only)
+                })
+                .collect();
+            Self {
+                nodes,
+                queue: VecDeque::new(),
+                timers: Vec::new(),
+                bodies: BTreeMap::new(),
+                prunes: BTreeMap::new(),
+                grafts: 0,
+                ihaves: BTreeMap::new(),
+                delivered: BTreeMap::new(),
+                lifo,
+            }
+        }
+
+        fn handle(&mut self, node: u32, event: InEvent<u32>) {
+            let mut out = VecDeque::new();
+            self.nodes[node as usize].handle(event, Instant::now(), &mut out);
+            for event in out {
+                match event {
+                    OutEvent::SendMessage(to, message) => {
+                        match &message {
+                            Message::Gossip(plumtree::Message::Gossip(_)) => {
+                                *self.bodies.entry((node, to)).or_default() += 1;
+                            }
+                            Message::Gossip(plumtree::Message::Prune) => {
+                                *self.prunes.entry((node, to)).or_default() += 1;
+                            }
+                            Message::Gossip(plumtree::Message::Graft(_)) => self.grafts += 1,
+                            Message::Gossip(plumtree::Message::IHave(_)) => {
+                                *self.ihaves.entry((node, to)).or_default() += 1;
+                            }
+                            _ => {}
+                        }
+                        self.queue.push_back((node, to, message));
+                    }
+                    OutEvent::EmitEvent(Event::Received(_)) => {
+                        *self.delivered.entry(node).or_default() += 1;
+                    }
+                    OutEvent::ScheduleTimer(_, Timer::Gossip(timer))
+                        if !matches!(timer, plumtree::Timer::EvictCache) =>
+                    {
+                        self.timers.push((node, timer));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn command(&mut self, node: u32, command: Command<u32>) {
+            self.handle(node, InEvent::Command(command));
+        }
+
+        /// Delivers the message that is next in the order of this mesh. Returns false if none.
+        fn step(&mut self) -> bool {
+            let next = if self.lifo {
+                self.queue.pop_back()
+            } else {
+                self.queue.pop_front()
+            };
+            let Some((from, to, message)) = next else {
+                return false;
+            };
+            self.handle(to, InEvent::RecvMessage(from, message));
+            true
+        }
+
+        /// Delivers messages, and fires the broadcast timers, until nothing is left.
+        fn settle(&mut self) {
+            for _ in 0..10_000 {
+                if self.step() {
+                    continue;
+                }
+                if self.timers.is_empty() {
+                    return;
+                }
+                for (node, timer) in std::mem::take(&mut self.timers) {
+                    self.handle(node, InEvent::TimerExpired(Timer::Gossip(timer)));
+                }
+            }
+            panic!("the exchange did not end");
+        }
+
+        /// Starts the topic on node 0, and joins each other node through node 0.
+        fn join_all(&mut self) {
+            self.command(0, Command::Join(vec![]));
+            for node in 1..self.nodes.len() as u32 {
+                self.command(node, Command::Join(vec![0]));
+                self.settle();
+            }
+        }
+
+        fn broadcast(&mut self, node: u32, content: &'static str) {
+            self.command(
+                node,
+                Command::Broadcast(Bytes::from_static(content.as_bytes()), Scope::Swarm),
+            );
+            self.settle();
+        }
+
+        fn bodies_to(&self, to: u32) -> usize {
+            self.bodies
+                .iter()
+                .filter(|((_, receiver), _)| *receiver == to)
+                .map(|(_, count)| count)
+                .sum()
+        }
+
+        fn delivered_to(&self, node: u32) -> usize {
+            self.delivered.get(&node).copied().unwrap_or(0)
+        }
+
+        /// Forgets the counts, so a test counts from this point.
+        fn reset_counts(&mut self) {
+            self.bodies.clear();
+            self.prunes.clear();
+            self.grafts = 0;
+            self.ihaves.clear();
+            self.delivered.clear();
+        }
+
+        fn neighbors(&self, node: u32) -> Vec<u32> {
+            self.nodes[node as usize]
+                .swarm
+                .active_view
+                .iter()
+                .copied()
+                .collect()
+        }
+
+        /// The nodes that hold `LAZY` in their eager set.
+        fn eager_holders(&self) -> Vec<u32> {
+            (0..self.nodes.len() as u32)
+                .filter(|id| {
+                    self.nodes[*id as usize]
+                        .gossip
+                        .eager_push_peers
+                        .contains(&LAZY)
+                })
+                .collect()
+        }
+    }
+
+    const CONTENT: [&str; 6] = ["m0", "m1", "m2", "m3", "m4", "m5"];
+
+    /// The control: a node that does not ask for the mode gets the bodies, so the tests below
+    /// count something.
+    #[test]
+    fn a_node_in_the_default_mode_gets_the_bodies() {
+        let mut mesh = Mesh::new(4, false, false);
+        mesh.join_all();
+        mesh.reset_counts();
+        mesh.broadcast(0, CONTENT[0]);
+        assert!(mesh.bodies_to(LAZY) >= 1, "no body reached the node");
+        assert_eq!(mesh.delivered_to(LAZY), 1);
+    }
+
+    /// After the settle, no neighbor sends a body to the node, whatever the origin of the
+    /// message. A receiver that pushes on counts as a sender.
+    #[test]
+    fn a_lazy_only_node_gets_no_body_from_any_neighbor() {
+        let mut mesh = Mesh::new(4, false, true);
+        mesh.join_all();
+        mesh.reset_counts();
+        for (index, origin) in [0, 1, 3, 0, 1, 3].into_iter().enumerate() {
+            mesh.broadcast(origin, CONTENT[index]);
+        }
+        assert_eq!(mesh.bodies_to(LAZY), 0, "{:?}", mesh.bodies);
+        assert_eq!(mesh.delivered_to(LAZY), 0);
+        assert!(
+            mesh.eager_holders().is_empty(),
+            "{:?}",
+            mesh.eager_holders()
+        );
+        for node in [0, 1, 3] {
+            assert_eq!(mesh.delivered_to(node), 4, "node {node} missed a message");
+        }
+    }
+
+    /// The node answers a body with a `Prune`, drops it, and forwards nothing.
+    #[test]
+    fn a_lazy_only_node_answers_a_body_with_a_prune_and_drops_it() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.join_all();
+        mesh.reset_counts();
+        // A body from a neighbor that has the node in its eager set: the state of the race.
+        let body = {
+            let mut sender = Mesh::new(2, false, false);
+            sender.join_all();
+            sender.command(
+                0,
+                Command::Broadcast(Bytes::from_static(b"raced"), Scope::Swarm),
+            );
+            sender
+                .queue
+                .iter()
+                .find_map(|(_, _, message)| match message {
+                    Message::Gossip(plumtree::Message::Gossip(gossip)) => Some(gossip.clone()),
+                    _ => None,
+                })
+                .expect("the broadcast has a body")
+        };
+        mesh.handle(
+            LAZY,
+            InEvent::RecvMessage(0, Message::Gossip(plumtree::Message::Gossip(body))),
+        );
+        mesh.settle();
+        assert_eq!(mesh.delivered_to(LAZY), 0);
+        assert_eq!(mesh.prunes.get(&(LAZY, 0)).copied(), Some(1));
+        assert_eq!(
+            mesh.bodies
+                .iter()
+                .filter(|((from, _), _)| *from == LAZY)
+                .count(),
+            0
+        );
+    }
+
+    /// The node never asks for a body: an `IHave` that times out leads to no `Graft`.
+    #[test]
+    fn a_lazy_only_node_sends_no_graft_on_an_announcement() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.join_all();
+        mesh.reset_counts();
+        let ihave = plumtree::Message::test_ihave();
+        mesh.handle(LAZY, InEvent::RecvMessage(0, Message::Gossip(ihave)));
+        mesh.settle();
+        assert_eq!(mesh.grafts, 0);
+        assert_eq!(mesh.delivered_to(LAZY), 0);
+    }
+
+    /// A joiner through the node is still introduced, and the swarm still serves the joiner.
+    #[test]
+    fn a_joiner_through_a_lazy_only_node_is_introduced() {
+        let mut mesh = Mesh::new(5, false, true);
+        mesh.command(0, Command::Join(vec![]));
+        mesh.command(1, Command::Join(vec![0]));
+        mesh.settle();
+        mesh.command(LAZY, Command::Join(vec![0]));
+        mesh.settle();
+        mesh.command(3, Command::Join(vec![LAZY]));
+        mesh.settle();
+        assert!(!mesh.neighbors(3).is_empty(), "the joiner has no neighbor");
+        assert!(
+            mesh.neighbors(3).iter().any(|peer| *peer != LAZY),
+            "the joiner is linked to {:?} only",
+            mesh.neighbors(3)
+        );
+        mesh.reset_counts();
+        mesh.broadcast(0, CONTENT[0]);
+        assert_eq!(mesh.delivered_to(3), 1);
+        assert_eq!(mesh.bodies_to(LAZY), 0);
+    }
+
+    /// A neighbor that leaves and comes back puts the node in its lazy set again, before any
+    /// body.
+    #[test]
+    fn a_lazy_only_node_prunes_again_when_a_neighbor_comes_back() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.join_all();
+        mesh.handle(LAZY, InEvent::PeerDisconnected(0));
+        mesh.handle(0, InEvent::PeerDisconnected(LAZY));
+        mesh.settle();
+        assert!(
+            !mesh.neighbors(0).contains(&LAZY),
+            "setup: the link is down"
+        );
+        mesh.reset_counts();
+        mesh.command(0, Command::Neighbor(vec![LAZY]));
+        mesh.settle();
+        assert!(mesh.neighbors(0).contains(&LAZY), "setup: the link is up");
+        assert!(
+            mesh.prunes.get(&(LAZY, 0)).copied().unwrap_or(0) >= 1,
+            "no Prune: {:?}",
+            mesh.prunes
+        );
+        mesh.broadcast(1, CONTENT[0]);
+        mesh.broadcast(0, CONTENT[1]);
+        assert_eq!(mesh.bodies_to(LAZY), 0, "{:?}", mesh.bodies);
+        assert!(mesh.eager_holders().is_empty());
+    }
+
+    /// A command does not change the mode of a node that exists: `JoinLazyOnly` on a node that
+    /// the constructor made a default node does not make it prune.
+    #[test]
+    fn the_command_does_not_change_the_mode() {
+        let mut mesh = Mesh::new(3, false, false);
+        mesh.command(0, Command::Join(vec![]));
+        mesh.command(1, Command::Join(vec![0]));
+        mesh.settle();
+        mesh.command(LAZY, Command::JoinLazyOnly(vec![0]));
+        mesh.settle();
+        assert!(!mesh.nodes[LAZY as usize].is_lazy_only());
+        mesh.reset_counts();
+        mesh.broadcast(0, CONTENT[0]);
+        assert!(mesh.bodies_to(LAZY) >= 1, "the node was lazy-only");
+        assert_eq!(mesh.prunes.get(&(LAZY, 0)).copied().unwrap_or(0), 0);
+    }
+
+    /// A lazy-only node does not broadcast: no body and no announcement leave it.
+    #[test]
+    fn a_lazy_only_node_does_not_broadcast() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.join_all();
+        mesh.reset_counts();
+        mesh.broadcast(LAZY, CONTENT[0]);
+        assert!(mesh.bodies.is_empty(), "{:?}", mesh.bodies);
+        assert!(mesh.ihaves.is_empty(), "{:?}", mesh.ihaves);
+        assert_eq!(mesh.delivered_to(0), 0);
+        assert_eq!(mesh.delivered_to(1), 0);
+    }
+
+    /// The node asks first for the link, and its neighbors still send it no body.
+    #[test]
+    fn a_lazy_only_node_that_asks_for_the_link_gets_no_body() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.command(0, Command::Join(vec![]));
+        mesh.command(1, Command::Join(vec![0]));
+        mesh.settle();
+        mesh.command(LAZY, Command::Join(vec![]));
+        mesh.command(LAZY, Command::Neighbor(vec![0]));
+        mesh.settle();
+        assert!(mesh.neighbors(LAZY).contains(&0), "setup: the link is up");
+        mesh.reset_counts();
+        mesh.broadcast(0, CONTENT[0]);
+        mesh.broadcast(1, CONTENT[1]);
+        assert_eq!(mesh.bodies_to(LAZY), 0, "{:?}", mesh.bodies);
+        assert!(mesh.eager_holders().is_empty());
+    }
+
+    /// A neighbor that joins the node again with a `Join` still sends it no body.
+    #[test]
+    fn a_neighbor_that_joins_the_lazy_only_node_again_sends_no_body() {
+        let mut mesh = Mesh::new(3, false, true);
+        mesh.join_all();
+        mesh.command(1, Command::Join(vec![LAZY]));
+        mesh.settle();
+        mesh.reset_counts();
+        mesh.broadcast(0, CONTENT[0]);
+        mesh.broadcast(1, CONTENT[1]);
+        assert_eq!(mesh.bodies_to(LAZY), 0, "{:?}", mesh.bodies);
+        assert!(mesh.eager_holders().is_empty());
+    }
+
+    /// Measures the race of the `Prune`: a broadcast that starts while the join is in flight. It
+    /// prints, for each order of delivery and each point of the join, how many bodies reach the
+    /// node. After the join settles, no body reaches it.
+    #[test]
+    fn the_prune_race_ends_after_one_body_per_neighbor() {
+        for lifo in [false, true] {
+            let mut first_body = Vec::new();
+            for point in 0..40 {
+                let mut mesh = Mesh::new(4, lifo, true);
+                mesh.command(0, Command::Join(vec![]));
+                mesh.command(1, Command::Join(vec![0]));
+                mesh.settle();
+                mesh.command(3, Command::Join(vec![0]));
+                mesh.settle();
+                mesh.reset_counts();
+                mesh.command(LAZY, Command::Join(vec![0]));
+                for _ in 0..point {
+                    mesh.step();
+                }
+                mesh.command(
+                    0,
+                    Command::Broadcast(Bytes::from_static(b"in flight"), Scope::Swarm),
+                );
+                mesh.settle();
+                assert!(
+                    mesh.bodies_to(LAZY) <= mesh.neighbors(LAZY).len(),
+                    "more than 1 body per neighbor: {:?}",
+                    mesh.bodies
+                );
+                first_body.push(mesh.bodies_to(LAZY));
+                for (index, content) in CONTENT.iter().enumerate() {
+                    let before = mesh.bodies_to(LAZY);
+                    mesh.broadcast(index as u32 % 2, content);
+                    assert_eq!(
+                        mesh.bodies_to(LAZY),
+                        before,
+                        "a body after the settle, order lifo={lifo}, point {point}"
+                    );
+                }
+                assert_eq!(mesh.delivered_to(LAZY), 0);
+            }
+            let with_body = first_body.iter().filter(|count| **count > 0).count();
+            println!(
+                "LAZYRACE lifo={lifo} points=40 with_body={with_body} max_bodies={}",
+                first_body.iter().max().unwrap()
+            );
+        }
     }
 }

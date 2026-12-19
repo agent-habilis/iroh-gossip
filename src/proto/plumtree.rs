@@ -487,11 +487,31 @@ pub struct State<PI> {
     pub(crate) stats: Stats,
 
     max_message_size: usize,
+
+    /// Whether this node asks for no message body, see [`Command::JoinLazyOnly`]. It is set
+    /// when the state is created.
+    ///
+    /// [`Command::JoinLazyOnly`]: crate::proto::Command::JoinLazyOnly
+    lazy_only: bool,
 }
 
 impl<PI: PeerIdentity> State<PI> {
     /// Initialize the [`State`] of a plumtree.
+    #[cfg(any(test, feature = "experimental-proto-internals"))]
     pub fn new(me: PI, config: Config, max_message_size: usize) -> Self {
+        Self::with_lazy_only(me, config, max_message_size, false)
+    }
+
+    /// Initialize the [`State`] of a plumtree. A `lazy_only` node asks for no message body, see
+    /// [`Command::JoinLazyOnly`].
+    ///
+    /// [`Command::JoinLazyOnly`]: crate::proto::Command::JoinLazyOnly
+    pub fn with_lazy_only(
+        me: PI,
+        config: Config,
+        max_message_size: usize,
+        lazy_only: bool,
+    ) -> Self {
         Self {
             me,
             eager_push_peers: Default::default(),
@@ -509,7 +529,13 @@ impl<PI: PeerIdentity> State<PI> {
             init: false,
             stats: Default::default(),
             max_message_size,
+            lazy_only,
         }
+    }
+
+    /// Returns whether this node asks for no message body.
+    pub(super) fn is_lazy_only(&self) -> bool {
+        self.lazy_only
     }
 
     /// Handle an [`InEvent`].
@@ -615,6 +641,12 @@ impl<PI: PeerIdentity> State<PI> {
     /// Will be pushed in full to eager peers.
     /// Pushing the message id to the lazy peers is delayed by a timer.
     fn broadcast(&mut self, content: Bytes, scope: Scope, now: Instant, io: &mut impl IO<PI>) {
+        // A neighbor that asked for the message of this node would make it an eager peer, and
+        // then the node would get bodies.
+        if self.lazy_only {
+            warn!("a lazy-only node does not broadcast, dropped");
+            return;
+        }
         // A message over the limit, at any hop, cannot go out, so we neither cache
         // nor announce it.
         if max_gossip_size(content.len(), scope) > self.max_message_size {
@@ -651,6 +683,12 @@ impl<PI: PeerIdentity> State<PI> {
         now: Instant,
         io: &mut impl IO<PI>,
     ) {
+        // A body that arrives before the `Prune` of the neighbor took effect. The `Prune` that
+        // answers it ends the pushes, and the body goes no further.
+        if self.lazy_only {
+            io.send(sender, Message::Prune);
+            return;
+        }
         // Validate that the message id is the blake3 hash of the message content.
         if !message.validate() {
             // TODO: Do we want to take any measures against the sender if we received a message
@@ -820,6 +858,10 @@ impl<PI: PeerIdentity> State<PI> {
     /// > target maximum recovery latency, defined by the application requirements. This is a
     /// > parameter that should be statically configured at deployment time. (p8)
     fn on_ihave(&mut self, sender: PI, ihaves: Vec<IHave>, io: &mut impl IO<PI>) {
+        // A node that asks for no body never asks for one.
+        if self.lazy_only {
+            return;
+        }
         for ihave in ihaves {
             if !self.received_messages.contains_key(&ihave.id) {
                 // Queue each peer once, as it answers every graft. A new
@@ -907,8 +949,14 @@ impl<PI: PeerIdentity> State<PI> {
     /// Makes a new neighbor an eager peer.
     /// The new neighbor is offered each cached message with an `IHave`. It asks for the ones that
     /// it misses with a `Graft`, so no duplicate and no `Prune` arises.
+    ///
+    /// A node that asks for no body sends a `Prune` at once, so the neighbor puts the node in its
+    /// lazy set before it pushes a body.
     pub(super) fn on_neighbor_up(&mut self, peer: PI, io: &mut impl IO<PI>) {
         self.add_eager(peer);
+        if self.lazy_only {
+            io.send(peer, Message::Prune);
+        }
         let offers: Vec<IHave> = self
             .cache
             .values()
@@ -925,6 +973,17 @@ impl<PI: PeerIdentity> State<PI> {
         }
         self.lazy_push_queue.entry(peer).or_default().extend(offers);
         self.schedule_dispatch(io);
+    }
+
+    /// Handles that the membership layer sent a `Neighbor` message to `peer`.
+    ///
+    /// The peer holds this node as a neighbor only after it handles that message. A `Prune` that
+    /// comes before it has no effect, so a node that asks for no body sends one more `Prune`
+    /// behind the message. The stream of a peer keeps the order.
+    pub(super) fn on_neighbor_message_sent(&mut self, peer: PI, io: &mut impl IO<PI>) {
+        if self.lazy_only {
+            io.send(peer, Message::Prune);
+        }
     }
 
     /// Forgets a neighbor that left the topic.
