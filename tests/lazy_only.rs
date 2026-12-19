@@ -114,6 +114,28 @@ struct Counts {
     third_neighbors: usize,
 }
 
+/// Waits until the nodes receive no control message for 500 ms, for 10 s at most.
+async fn wait_for_quiet_wire(nodes: &[&Node]) {
+    let received = || -> u64 {
+        nodes
+            .iter()
+            .map(|node| node.gossip.metrics().msgs_ctrl_recv.get())
+            .sum()
+    };
+    let mut last = received();
+    let mut quiet = 0;
+    for _ in 0..100 {
+        sleep(Duration::from_millis(100)).await;
+        let now = received();
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+        if quiet >= 5 {
+            return;
+        }
+    }
+    panic!("control messages still arrive after 10 s");
+}
+
 /// Alice broadcasts.
 async fn run(third_is_lazy: bool) -> Counts {
     let lookup = MemoryLookup::new();
@@ -129,8 +151,8 @@ async fn run(third_is_lazy: bool) -> Counts {
     third_sub.wait_for_neighbors(2).await;
     alice_sub.wait_for_neighbors(2).await;
     bob_sub.wait_for_neighbors(2).await;
-    // The `Prune` of the third node follows its link, so it needs a moment on the wire.
-    sleep(Duration::from_millis(500)).await;
+    // The `Prune` of the third node follows its link: wait until no control message arrives.
+    wait_for_quiet_wire(&[&alice, &bob]).await;
     for index in 0..MESSAGES {
         alice_sub
             .tx

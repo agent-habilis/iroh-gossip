@@ -33,7 +33,9 @@ pub enum Error {
     LazyOnlyBroadcast,
     /// The node has the topic with another mode already, see [`JoinOptions::lazy_only`].
     ///
-    /// Drop all handles of the topic, then subscribe again to change the mode.
+    /// Drop all handles of the topic, then subscribe again to change the mode. The topic ends
+    /// after the last drop, but not at once: if this error comes right after the drop, retry
+    /// after the topic ended.
     ///
     /// [`JoinOptions::lazy_only`]: crate::JoinOptions::lazy_only
     #[error("the topic is open with lazy_only = {lazy_only}")]
