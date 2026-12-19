@@ -497,7 +497,7 @@ pub struct State<PI> {
 
 impl<PI: PeerIdentity> State<PI> {
     /// Initialize the [`State`] of a plumtree.
-    #[cfg(any(test, feature = "experimental-proto-internals"))]
+    #[cfg(test)]
     pub fn new(me: PI, config: Config, max_message_size: usize) -> Self {
         Self::with_lazy_only(me, config, max_message_size, false)
     }
