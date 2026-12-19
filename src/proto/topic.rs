@@ -248,7 +248,7 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
     ///
     /// Panics if [`Config::max_message_size`] is below [`MIN_MAX_MESSAGE_SIZE`].
     #[cfg(any(test, feature = "experimental-proto-internals"))]
-    pub fn with_rng(me: PI,me_data: Option<PeerData>, config: Config, rng: R) -> Self {
+    pub fn with_rng(me: PI, me_data: Option<PeerData>, config: Config, rng: R) -> Self {
         Self::with_rng_and_lazy_only(me, me_data, config, rng, false)
     }
 
