@@ -65,9 +65,9 @@ impl Dialer {
         let Some(dials) = self.pending_dials.get_mut(&endpoint_id) else {
             return;
         };
-        if !dials
+        if dials
             .last()
-            .is_some_and(|dial| dial.started.elapsed() >= SECOND_DIAL_AFTER)
+            .is_none_or(|dial| dial.started.elapsed() < SECOND_DIAL_AFTER)
         {
             return;
         }
