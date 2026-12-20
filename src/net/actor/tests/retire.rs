@@ -135,14 +135,17 @@ async fn retried_refused_requests_do_not_keep_the_connection() -> Result {
     let retries = async {
         let mut buffer = Vec::new();
         for _ in 0..3 * RETIRE_GRACE.as_secs() / 2 {
-            let mut stream = peer_conn.open_uni().await.expect("open stream");
-            wire::StreamHeader::write(topic, &mut stream, &mut buffer, TEST_FRAME_LIMIT)
-                .await
-                .expect("write header");
-            wire::write_message(&mut stream, &request, &mut buffer, TEST_FRAME_LIMIT)
-                .await
-                .expect("write request");
-            stream.finish().expect("finish");
+            // A closed connection is the expected end of the retries.
+            let Ok(mut stream) = peer_conn.open_uni().await else {
+                break;
+            };
+            let header =
+                wire::StreamHeader::write(topic, &mut stream, &mut buffer, TEST_FRAME_LIMIT).await;
+            let message =
+                wire::write_message(&mut stream, &request, &mut buffer, TEST_FRAME_LIMIT).await;
+            if header.is_err() || message.is_err() || stream.finish().is_err() {
+                break;
+            }
             tokio::time::sleep(RETIRE_GRACE - Duration::from_secs(2)).await;
         }
     };
