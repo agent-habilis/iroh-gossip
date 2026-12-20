@@ -890,7 +890,11 @@ async fn recv_loop_does_not_count_a_lone_disconnect() -> Result {
 async fn recv_loop_counts_the_other_streams() -> Result {
     let topic: TopicId = blake3::hash(b"recv_other_streams").into();
     let join = join_message(topic, 0).message;
-    assert_eq!(recv_uses(&[join.clone()], topic).await?, 1, "a join");
+    assert_eq!(
+        recv_uses(std::slice::from_ref(&join), topic).await?,
+        1,
+        "a join"
+    );
     let neighbor = neighbor_message(topic).message;
     assert_eq!(
         recv_uses(&[neighbor, join], topic).await?,

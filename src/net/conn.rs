@@ -490,6 +490,9 @@ impl TopicReader {
     }
 }
 
+/// The result of a live send stream: its topic, its id, and what it carried.
+type EndedStream = (TopicId, StreamId, Arc<Mutex<Carried>>);
+
 /// A stream that we write, and what it carried so far.
 struct OpenStream {
     stream: SendStream,
@@ -502,7 +505,7 @@ pub(super) struct SendLoop {
     buffer: Vec<u8>,
     max_message_size: usize,
     /// A future per stream, which resolves once the peer stopped it or acknowledged all of it.
-    live_streams: FuturesUnordered<BoxFuture<(TopicId, StreamId, Arc<Mutex<Carried>>)>>,
+    live_streams: FuturesUnordered<BoxFuture<EndedStream>>,
     queue_lease: QueueLease,
     /// The topics that wanted the peer when the writer started, for which it opens streams.
     initial_topics: Vec<TopicId>,
