@@ -1476,7 +1476,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=4da27fe6e7ed2b9cf19961da2078da27a8ef95d7#4da27fe6e7ed2b9cf19961da2078da27a8ef95d7"
+source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
 dependencies = [
  "axum",
  "backon",
@@ -1526,7 +1526,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=4da27fe6e7ed2b9cf19961da2078da27a8ef95d7#4da27fe6e7ed2b9cf19961da2078da27a8ef95d7"
+source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1545,7 +1545,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=4da27fe6e7ed2b9cf19961da2078da27a8ef95d7#4da27fe6e7ed2b9cf19961da2078da27a8ef95d7"
+source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1638,7 +1638,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=4da27fe6e7ed2b9cf19961da2078da27a8ef95d7#4da27fe6e7ed2b9cf19961da2078da27a8ef95d7"
+source = "git+https://github.com/agent-habilis/iroh?rev=36d3b8b4df385d09b036b8bb3d34ab983018ded0#36d3b8b4df385d09b036b8bb3d34ab983018ded0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2197,7 +2197,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=41e80733bb5078b1cc2d432f90d4afa47ce476dc#41e80733bb5078b1cc2d432f90d4afa47ce476dc"
+source = "git+https://github.com/agent-habilis/noq?rev=8ea7f215ad4a662fbb2239238cc8d49033624534#8ea7f215ad4a662fbb2239238cc8d49033624534"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2218,7 +2218,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/noq?rev=41e80733bb5078b1cc2d432f90d4afa47ce476dc#41e80733bb5078b1cc2d432f90d4afa47ce476dc"
+source = "git+https://github.com/agent-habilis/noq?rev=8ea7f215ad4a662fbb2239238cc8d49033624534#8ea7f215ad4a662fbb2239238cc8d49033624534"
 dependencies = [
  "aes-gcm",
  "bytes",
