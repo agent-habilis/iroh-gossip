@@ -2,7 +2,7 @@
 
 use std::{
     collections::{hash_map, BTreeMap, HashMap},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -122,21 +122,64 @@ pub(super) fn count_use(flag: &watch::Sender<Streams>) {
 }
 
 /// Returns once the connection had no stream in either direction for [`RETIRE_GRACE`].
+///
+/// The grace starts over when a stream that counts as use ends. A stream that
+/// does not count, see [`Carried`], keeps the connection while it is open, but
+/// it does not start the grace over.
 pub(super) async fn retire(
     mut ours: watch::Receiver<Streams>,
     mut theirs: watch::Receiver<Streams>,
 ) {
+    let mut seen = (ours.borrow().uses, theirs.borrow().uses);
+    let mut deadline = time::Instant::now() + RETIRE_GRACE;
     loop {
-        let ours_open = ours.borrow_and_update().open;
-        let theirs_open = theirs.borrow_and_update().open;
+        let (ours_now, theirs_now) = (*ours.borrow_and_update(), *theirs.borrow_and_update());
+        if (ours_now.uses, theirs_now.uses) != seen {
+            seen = (ours_now.uses, theirs_now.uses);
+            deadline = time::Instant::now() + RETIRE_GRACE;
+        }
         tokio::select! {
             // A stream that opens at the deadline keeps the connection.
             biased;
             // A dropped sender would make `changed` return at once.
             res = ours.changed() => if res.is_err() { std::future::pending().await },
             res = theirs.changed() => if res.is_err() { std::future::pending().await },
-            () = time::sleep(RETIRE_GRACE), if !ours_open && !theirs_open => return,
+            () = time::sleep_until(deadline), if !ours_now.open && !theirs_now.open => return,
         }
+    }
+}
+
+/// What a stream carried, to tell the stream of a refused request from use of the connection.
+///
+/// A node that has no free slot refuses a `Neighbor` request of low priority with a
+/// `Disconnect`. A lone request, or a lone `Disconnect`, is the stream of such a
+/// refusal. A request that the peer accepts goes on to carry more. A node that
+/// retries a refusal in a loop must not keep the connection open with it.
+#[derive(Debug, Default)]
+struct Carried {
+    messages: usize,
+    only_refusal_parts: bool,
+}
+
+impl Carried {
+    fn new() -> Self {
+        Self {
+            messages: 0,
+            only_refusal_parts: true,
+        }
+    }
+
+    fn add(&mut self, message: &crate::proto::topic::Message<PublicKey>) {
+        let part = message.is_disconnect() || message.is_refusable_request();
+        self.only_refusal_parts &= part && self.messages == 0;
+        self.messages += 1;
+    }
+
+    /// Whether the end of the stream counts as use of the connection.
+    ///
+    /// A stream without a message keeps the connection for its topic, so it counts.
+    fn counts(&self) -> bool {
+        self.messages == 0 || !self.only_refusal_parts
     }
 }
 
@@ -370,9 +413,10 @@ impl RecvLoop {
                         streams.insert((topic, id), Order::Waiting(state));
                     }
                 }
-                Some((state, res)) = read_futures.next(), if !read_futures.is_empty() => {
+                Some((mut state, res)) = read_futures.next(), if !read_futures.is_empty() => {
                     match res {
                         Ok(Some(msg)) => {
+                            state.carried.add(&msg.message);
                             if self.in_event_tx.send(InEvent::RecvMessage(self.remote_endpoint_id, msg)).await.is_err() {
                                 debug!("stop recv loop: actor closed");
                                 break;
@@ -386,7 +430,9 @@ impl RecvLoop {
                         Err(err) => debug!("recv stream closed with error: {err:#}"),
                     }
                     let (topic, id) = (state.header.topic, state.stream.id());
-                    count_use(&self.has_streams);
+                    if state.carried.counts() {
+                        count_use(&self.has_streams);
+                    }
                     streams.remove(&(topic, id));
                     // Start reading the next stream for this topic, unless we already do.
                     let after = streams.range_mut((topic, id)..).next();
@@ -416,6 +462,7 @@ struct TopicReader {
     header: StreamHeader,
     buffer: BytesMut,
     max_message_size: usize,
+    carried: Carried,
 }
 
 impl TopicReader {
@@ -428,6 +475,7 @@ impl TopicReader {
             max_message_size,
             stream,
             header,
+            carried: Carried::new(),
         })
     }
 
@@ -442,13 +490,19 @@ impl TopicReader {
     }
 }
 
+/// A stream that we write, and what it carried so far.
+struct OpenStream {
+    stream: SendStream,
+    carried: Arc<Mutex<Carried>>,
+}
+
 pub(super) struct SendLoop {
     conn: Connection,
-    streams: HashMap<TopicId, SendStream>,
+    streams: HashMap<TopicId, OpenStream>,
     buffer: Vec<u8>,
     max_message_size: usize,
     /// A future per stream, which resolves once the peer stopped it or acknowledged all of it.
-    live_streams: FuturesUnordered<BoxFuture<(TopicId, StreamId)>>,
+    live_streams: FuturesUnordered<BoxFuture<(TopicId, StreamId, Arc<Mutex<Carried>>)>>,
     queue_lease: QueueLease,
     /// The topics that wanted the peer when the writer started, for which it opens streams.
     initial_topics: Vec<TopicId>,
@@ -509,11 +563,13 @@ impl SendLoop {
                     _ = revoked.cancelled() => break,
                     // Before the queue: the queue of a busy peer is always ready, and
                     // would keep ended streams from being collected.
-                    Some((topic, id)) = self.live_streams.next(), if !self.live_streams.is_empty() => {
-                        count_use(&self.has_streams);
+                    Some((topic, id, carried)) = self.live_streams.next(), if !self.live_streams.is_empty() => {
+                        if carried.lock().expect("not poisoned").counts() {
+                            count_use(&self.has_streams);
+                        }
                         // The peer stopped the stream, as on a frame over its size limit.
                         // The next message of the topic opens a new one.
-                        if self.streams.get(&topic).is_some_and(|s| s.id() == id) {
+                        if self.streams.get(&topic).is_some_and(|s| s.stream.id() == id) {
                             self.streams.remove(&topic);
                         }
                         continue;
@@ -596,8 +652,10 @@ impl SendLoop {
             }
         }
         self.streams.clear();
-        while self.live_streams.next().await.is_some() {
-            count_use(&self.has_streams);
+        while let Some((_, _, carried)) = self.live_streams.next().await {
+            if carried.lock().expect("not poisoned").counts() {
+                count_use(&self.has_streams);
+            }
         }
         set_open(&self.has_streams, false);
         debug!("send loop closed");
@@ -615,13 +673,13 @@ impl SendLoop {
     /// This function is not cancellation-safe.
     async fn send(&mut self, item: &QueuedMessage) -> Result<(), WriteError> {
         let ProtoMessage { topic, message } = &item.message;
-        let stream = self
+        let open = self
             .streams
             .get_mut(topic)
             .expect("the stream was opened before");
         let len = item.encoded_len();
         match write_sized_message(
-            stream,
+            &mut open.stream,
             message,
             len,
             &mut self.buffer,
@@ -630,6 +688,7 @@ impl SendLoop {
         .await
         {
             Ok(()) => {
+                open.carried.lock().expect("not poisoned").add(message);
                 if message.is_disconnect() {
                     // Dropping a stream finishes it.
                     self.streams.remove(topic);
@@ -698,11 +757,13 @@ impl SendLoop {
         // The QUIC stack of the peer acknowledges data that its app did not read
         // yet, so this needs no timeout.
         let (id, stopped) = (stream.id(), stream.stopped());
+        let carried = Arc::new(Mutex::new(Carried::new()));
+        let ended = carried.clone();
         self.live_streams.push(Box::pin(async move {
             stopped.await.ok();
-            (topic, id)
+            (topic, id, ended)
         }));
-        entry.insert(stream);
+        entry.insert(OpenStream { stream, carried });
         Ok(true)
     }
 }

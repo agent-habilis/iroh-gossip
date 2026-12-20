@@ -166,6 +166,21 @@ impl Ttl {
 }
 
 impl<PI> Message<PI> {
+    /// Returns whether this is a `Neighbor` that the receiver can refuse.
+    ///
+    /// The reply that accepts a request has the priority of the request, so this
+    /// also holds for an accepting reply.
+    #[cfg(feature = "net")]
+    pub(crate) fn is_refusable_request(&self) -> bool {
+        matches!(
+            self,
+            Message::Neighbor(Neighbor {
+                priority: Priority::Low,
+                ..
+            })
+        )
+    }
+
     /// Returns a `Disconnect` that says that we are not on the topic.
     pub(crate) fn left() -> Self {
         Message::Disconnect(Disconnect {

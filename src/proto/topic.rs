@@ -141,6 +141,12 @@ impl<PI> Message<PI> {
         matches!(self, Message::Swarm(hyparview::Message::Disconnect(_)))
     }
 
+    /// Returns `true` if this is a `Neighbor` request that the peer can refuse.
+    #[cfg(feature = "net")]
+    pub(crate) fn is_refusable_request(&self) -> bool {
+        matches!(self, Message::Swarm(message) if message.is_refusable_request())
+    }
+
     /// Returns `true` if this announces messages, which the peer can still request.
     #[cfg(feature = "net")]
     pub(crate) fn is_announcement(&self) -> bool {
