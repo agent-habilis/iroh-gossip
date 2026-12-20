@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error_span, warn, Instrument};
 
 use super::{
-    queue::{set_if_changed, QueueItem, QueueLease, QueuedMessage},
+    queue::{QueueItem, QueueLease, QueuedMessage},
     wire::{read_message, write_sized_message, ReadError, StreamHeader, WriteError, OPEN_TIMEOUT},
     InEvent, ProtoMessage,
 };
@@ -96,11 +96,39 @@ pub(super) fn task_output<T>(res: Result<T, task::JoinError>) -> Option<T> {
     }
 }
 
+/// The streams that one side has on a connection.
+///
+/// `uses` counts the streams that ended and counted as use of the connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Streams {
+    pub(super) open: bool,
+    uses: u32,
+}
+
+impl Streams {
+    pub(super) fn new(open: bool) -> Self {
+        Self { open, uses: 0 }
+    }
+}
+
+/// Sets whether the side has streams, and wakes the receivers only if that changed.
+pub(super) fn set_open(flag: &watch::Sender<Streams>, open: bool) {
+    flag.send_if_modified(|streams| std::mem::replace(&mut streams.open, open) != open);
+}
+
+/// Notes that a stream ended, and that it counted as use of the connection.
+pub(super) fn count_use(flag: &watch::Sender<Streams>) {
+    flag.send_modify(|streams| streams.uses = streams.uses.wrapping_add(1));
+}
+
 /// Returns once the connection had no stream in either direction for [`RETIRE_GRACE`].
-pub(super) async fn retire(mut ours: watch::Receiver<bool>, mut theirs: watch::Receiver<bool>) {
+pub(super) async fn retire(
+    mut ours: watch::Receiver<Streams>,
+    mut theirs: watch::Receiver<Streams>,
+) {
     loop {
-        let ours_open = *ours.borrow_and_update();
-        let theirs_open = *theirs.borrow_and_update();
+        let ours_open = ours.borrow_and_update().open;
+        let theirs_open = theirs.borrow_and_update().open;
         tokio::select! {
             // A stream that opens at the deadline keeps the connection.
             biased;
@@ -156,8 +184,8 @@ pub(super) async fn connection_loop(
         first: queue_lease,
         mut later,
     } = leases.into();
-    let our_streams = watch::Sender::new(queue_lease.is_some());
-    let their_streams = watch::Sender::new(false);
+    let our_streams = watch::Sender::new(Streams::new(queue_lease.is_some()));
+    let their_streams = watch::Sender::new(Streams::default());
 
     // Of the last lease, to read after the I/O ends.
     let queue_closed = Mutex::new(queue_lease.as_ref().map(QueueLease::closing));
@@ -177,7 +205,7 @@ pub(super) async fn connection_loop(
         loop {
             if let Some((lease, topics)) = next.take() {
                 *queue_closed.lock().expect("not poisoned") = Some(lease.closing());
-                our_streams.send_replace(true);
+                set_open(&our_streams, true);
                 let flag = our_streams.clone();
                 let send_loop = SendLoop::new(conn.clone(), lease, max_message_size, flag, topics);
                 tokio::select! {
@@ -259,7 +287,7 @@ pub(super) struct RecvLoop {
     /// The actor shares it between all connections to the peer.
     handles_close: watch::Sender<bool>,
     /// Whether the peer has a stream open to us, from its first byte on.
-    has_streams: watch::Sender<bool>,
+    has_streams: watch::Sender<Streams>,
 }
 
 /// The result of a stream read: the stream, and its next message or its end.
@@ -272,7 +300,7 @@ impl RecvLoop {
         in_event_tx: mpsc::Sender<InEvent>,
         max_message_size: usize,
         handles_close: watch::Sender<bool>,
-        has_streams: watch::Sender<bool>,
+        has_streams: watch::Sender<Streams>,
     ) -> Self {
         Self {
             remote_endpoint_id,
@@ -301,7 +329,7 @@ impl RecvLoop {
         while !conn_is_closed || !header_futures.is_empty() || !read_futures.is_empty() {
             // A partial header counts. Only a broken peer keeps one partial.
             let open = !header_futures.is_empty() || !read_futures.is_empty();
-            set_if_changed(&self.has_streams, open);
+            set_open(&self.has_streams, open);
             tokio::select! {
                 _ = &mut closed, if !conn_is_closed => {
                     conn_is_closed = true;
@@ -358,6 +386,7 @@ impl RecvLoop {
                         Err(err) => debug!("recv stream closed with error: {err:#}"),
                     }
                     let (topic, id) = (state.header.topic, state.stream.id());
+                    count_use(&self.has_streams);
                     streams.remove(&(topic, id));
                     // Start reading the next stream for this topic, unless we already do.
                     let after = streams.range_mut((topic, id)..).next();
@@ -426,7 +455,7 @@ pub(super) struct SendLoop {
     /// Whether we have a stream to the peer.
     ///
     /// It is set before an open, and clears once [`Self::live_streams`] is empty.
-    has_streams: watch::Sender<bool>,
+    has_streams: watch::Sender<Streams>,
 }
 
 impl SendLoop {
@@ -434,7 +463,7 @@ impl SendLoop {
         conn: Connection,
         queue_lease: QueueLease,
         max_message_size: usize,
-        has_streams: watch::Sender<bool>,
+        has_streams: watch::Sender<Streams>,
         initial_topics: Vec<TopicId>,
     ) -> Self {
         Self {
@@ -471,7 +500,7 @@ impl SendLoop {
             loop {
                 // Every pass of the loop starts here, so the flag clears with the last stream.
                 if self.live_streams.is_empty() {
-                    set_if_changed(&self.has_streams, false);
+                    set_open(&self.has_streams, false);
                 }
                 let more = tokio::select! {
                     biased;
@@ -481,6 +510,7 @@ impl SendLoop {
                     // Before the queue: the queue of a busy peer is always ready, and
                     // would keep ended streams from being collected.
                     Some((topic, id)) = self.live_streams.next(), if !self.live_streams.is_empty() => {
+                        count_use(&self.has_streams);
                         // The peer stopped the stream, as on a frame over its size limit.
                         // The next message of the topic opens a new one.
                         if self.streams.get(&topic).is_some_and(|s| s.id() == id) {
@@ -566,8 +596,10 @@ impl SendLoop {
             }
         }
         self.streams.clear();
-        while self.live_streams.next().await.is_some() {}
-        set_if_changed(&self.has_streams, false);
+        while self.live_streams.next().await.is_some() {
+            count_use(&self.has_streams);
+        }
+        set_open(&self.has_streams, false);
         debug!("send loop closed");
         Ok(())
     }
@@ -652,7 +684,7 @@ impl SendLoop {
             return Ok(true);
         };
         // Before the open, which can wait at the stream limit of the peer.
-        set_if_changed(&self.has_streams, true);
+        set_open(&self.has_streams, true);
         let mut stream = tokio::select! {
             biased;
             // Before the open, so that a revoked lease starts no header.

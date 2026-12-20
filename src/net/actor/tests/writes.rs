@@ -29,7 +29,7 @@ async fn stalled_write_closes_the_connection() -> Result {
         conn,
         queue_lease,
         TEST_FRAME_LIMIT,
-        unset_flag(),
+        unset_streams(),
         Vec::new(),
     );
     let result = timeout(wire::WRITE_TIMEOUT * 5, send_loop.run())
@@ -54,7 +54,7 @@ async fn slow_reader_keeps_the_connection() -> Result {
     // At 64 KiB per 300 ms, the frame takes about 6.5 s, over the write timeout.
     let (count, len) = (1, 1_400_000);
     let queue_lease = queue_payloads(topic, count, len);
-    let send_loop = SendLoop::new(conn, queue_lease, 4 << 20, unset_flag(), Vec::new());
+    let send_loop = SendLoop::new(conn, queue_lease, 4 << 20, unset_streams(), Vec::new());
     let send = AbortOnDropHandle::new(spawn(async move { send_loop.run().await }));
 
     let start = Instant::now();
@@ -99,7 +99,7 @@ async fn stream_limit_closes_the_connection() -> Result {
         conn,
         queue.lease(),
         TEST_FRAME_LIMIT,
-        unset_flag(),
+        unset_streams(),
         Vec::new(),
     );
     let result = timeout(wire::OPEN_TIMEOUT * 5, send_loop.run())

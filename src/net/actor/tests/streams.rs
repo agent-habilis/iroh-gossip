@@ -116,8 +116,8 @@ async fn partial_header_keeps_the_connection() -> Result {
 }
 
 /// Waits until `flag` has `value`.
-async fn flag_becomes(flag: &mut watch::Receiver<bool>, value: bool) -> Result {
-    timeout(Duration::from_secs(5), flag.wait_for(|v| *v == value))
+async fn flag_becomes(flag: &mut watch::Receiver<Streams>, value: bool) -> Result {
+    timeout(Duration::from_secs(5), flag.wait_for(|v| v.open == value))
         .await
         .std_context("the flag did not change")?
         .anyerr()?;
@@ -134,7 +134,7 @@ async fn send_loop_reports_its_streams() -> Result {
     let topic: TopicId = blake3::hash(b"send_loop_reports_its_streams").into();
     let mut queue = SendQueue::new(queue::MIN_QUEUE_SIZE);
     // Set, as `connection_loop` creates it for a writer.
-    let flag = watch::Sender::new(true);
+    let flag = watch::Sender::new(Streams::new(true));
     let mut has_streams = flag.subscribe();
     let _send = AbortOnDropHandle::new(spawn(
         SendLoop::new(conn, queue.lease(), TEST_FRAME_LIMIT, flag, Vec::new()).run(),
@@ -148,10 +148,10 @@ async fn send_loop_reports_its_streams() -> Result {
     let message: Option<TopicMessage> =
         wire::read_message(&mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
     assert!(message.is_some(), "the message did not go out");
-    assert!(*has_streams.borrow(), "the open stream is not reported");
+    assert!(has_streams.borrow().open, "the open stream is not reported");
 
     // A new writer opens a stream for each topic of its lease, and the old one ends.
-    let next_flag = unset_flag();
+    let next_flag = unset_streams();
     let mut next_has_streams = next_flag.subscribe();
     let _next_send = AbortOnDropHandle::new(spawn(
         SendLoop::new(
@@ -174,7 +174,7 @@ async fn send_loop_reports_its_streams() -> Result {
     assert!(end.is_none(), "the old stream did not end");
     flag_becomes(&mut has_streams, false).await?;
     assert!(
-        *next_has_streams.borrow(),
+        next_has_streams.borrow().open,
         "the stream that opened again is not reported"
     );
 
@@ -220,7 +220,7 @@ async fn queued_message_comes_before_the_initial_topics() -> Result {
             conn,
             queue.lease(),
             TEST_FRAME_LIMIT,
-            unset_flag(),
+            unset_streams(),
             vec![initial],
         )
         .run(),
@@ -250,7 +250,7 @@ async fn left_topic_gets_no_initial_stream() -> Result {
             conn,
             queue.lease(),
             TEST_FRAME_LIMIT,
-            unset_flag(),
+            unset_streams(),
             vec![topic],
         )
         .run(),
@@ -283,7 +283,7 @@ async fn streams_of_a_topic_keep_their_order() -> Result {
         in_event_tx,
         TEST_FRAME_LIMIT,
         unset_flag(),
-        unset_flag(),
+        unset_streams(),
     );
     let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
 
@@ -326,7 +326,7 @@ async fn late_header_of_an_older_stream_does_not_wait() -> Result {
         in_event_tx,
         TEST_FRAME_LIMIT,
         unset_flag(),
-        unset_flag(),
+        unset_streams(),
     );
     let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
 
@@ -371,7 +371,7 @@ async fn closed_send_loop_lets_go_of_the_queue() -> Result {
         conn,
         queue.lease(),
         TEST_FRAME_LIMIT,
-        unset_flag(),
+        unset_streams(),
         Vec::new(),
     );
     peer_conn.close(0u32.into(), b"done");
@@ -431,7 +431,7 @@ async fn disconnect_ends_its_stream() -> Result {
     for message in messages {
         assert!(matches!(queue.send(message), Pushed::Queued));
     }
-    let send_loop = SendLoop::new(conn, queue.lease(), 1024, unset_flag(), Vec::new());
+    let send_loop = SendLoop::new(conn, queue.lease(), 1024, unset_streams(), Vec::new());
     drop(queue);
     let _send = AbortOnDropHandle::new(spawn(async move { send_loop.run().await }));
 
@@ -555,7 +555,7 @@ async fn bad_header_drops_only_its_stream() -> Result {
         in_event_tx,
         1024,
         unset_flag(),
-        unset_flag(),
+        unset_streams(),
     );
     let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
 
@@ -591,7 +591,7 @@ async fn pending_header_is_read_after_a_close() -> Result {
             in_event_tx,
             1024,
             unset_flag(),
-            unset_flag(),
+            unset_streams(),
         );
         // We poll it by hand, so that it sees the rest of the header only after the close.
         let run = recv_loop.run();
@@ -664,7 +664,7 @@ async fn partial_headers_are_limited() -> Result {
         in_event_tx,
         1024,
         unset_flag(),
-        unset_flag(),
+        unset_streams(),
     );
     let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
 
@@ -712,7 +712,7 @@ async fn partial_header_does_not_block_other_streams() -> Result {
         in_event_tx,
         1024,
         unset_flag(),
-        unset_flag(),
+        unset_streams(),
     );
     let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
 

@@ -25,7 +25,9 @@ use super::*;
 use crate::{
     api::{self, Command, Event, GossipReceiver, GossipSender},
     net::{
-        conn::{self, connection_loop, retire, task_output, RecvLoop, SendLoop, RETIRE_GRACE},
+        conn::{
+            self, connection_loop, retire, task_output, RecvLoop, SendLoop, Streams, RETIRE_GRACE,
+        },
         peers::{ConnId, Finished, PeerState, PEER_RETENTION},
         queue::{Pushed, QueueLease, SendQueue},
         subscriptions::{
@@ -381,6 +383,10 @@ async fn closed_with(conn: &Connection, code: u32) -> Result {
 
 fn unset_flag() -> watch::Sender<bool> {
     watch::channel(false).0
+}
+
+fn unset_streams() -> watch::Sender<Streams> {
+    watch::channel(Streams::default()).0
 }
 
 /// Opens a stream with our header, as a new node does on each stream.

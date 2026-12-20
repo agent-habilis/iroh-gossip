@@ -9,12 +9,20 @@ enum Step {
     Theirs(bool),
 }
 
+/// Opens a stream, or ends one that counted as use of the connection.
+fn set_streams(flag: &watch::Sender<Streams>, open: bool) {
+    if !open {
+        conn::count_use(flag);
+    }
+    conn::set_open(flag, open);
+}
+
 /// Runs `retire` on paused time, applies `steps` at their offsets, and returns when it ended.
 ///
 /// Each step comes at its offset in seconds. `None` means `retire` did not end within a minute.
 async fn retire_ends_after(steps: &[(u64, Step)]) -> Option<Duration> {
-    let ours = unset_flag();
-    let theirs = unset_flag();
+    let ours = unset_streams();
+    let theirs = unset_streams();
     let start = Instant::now();
     let mut retire = std::pin::pin!(retire(ours.subscribe(), theirs.subscribe()));
     for (at, step) in steps {
@@ -24,8 +32,8 @@ async fn retire_ends_after(steps: &[(u64, Step)]) -> Option<Duration> {
             _ = n0_future::time::sleep_until(at) => {}
         }
         match step {
-            Step::Ours(open) => ours.send_replace(*open),
-            Step::Theirs(open) => theirs.send_replace(*open),
+            Step::Ours(open) => set_streams(&ours, *open),
+            Step::Theirs(open) => set_streams(&theirs, *open),
         };
     }
     timeout(Duration::from_secs(60), retire)
