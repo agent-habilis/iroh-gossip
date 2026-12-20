@@ -7,6 +7,10 @@ enum Step {
     Ours(bool),
     /// The receive loop reports whether the peer has streams.
     Theirs(bool),
+    /// Our send loop has a stream or ends one that did not count as use, as one of a refused request.
+    OursUnused(bool),
+    /// The same for the stream of the peer.
+    TheirsUnused(bool),
 }
 
 /// Opens a stream, or ends one that counted as use of the connection.
@@ -34,6 +38,8 @@ async fn retire_ends_after(steps: &[(u64, Step)]) -> Option<Duration> {
         match step {
             Step::Ours(open) => set_streams(&ours, *open),
             Step::Theirs(open) => set_streams(&theirs, *open),
+            Step::OursUnused(open) => conn::set_open(&ours, *open),
+            Step::TheirsUnused(open) => conn::set_open(&theirs, *open),
         };
     }
     timeout(Duration::from_secs(60), retire)
@@ -72,6 +78,153 @@ async fn retire_starts_over_after_a_short_stream() {
         retire_ends_after(&[(3, Step::Theirs(true)), (4, Step::Theirs(false))]).await,
         Some(Duration::from_secs(4) + RETIRE_GRACE)
     );
+}
+
+/// A stream of a refused request does not start the grace over, on either side.
+///
+/// The requester sends a `Neighbor` and gets a `Disconnect`. A full peer refuses
+/// again at each retry, so a retry within the grace would keep the connection.
+#[tokio::test(start_paused = true)]
+async fn retire_ignores_the_streams_of_refused_requests() {
+    let gap = RETIRE_GRACE.as_secs() - 2;
+    let mut steps = Vec::new();
+    for round in 1..=3 * RETIRE_GRACE.as_secs() / gap {
+        let at = round * gap;
+        steps.push((at, Step::OursUnused(true)));
+        steps.push((at, Step::TheirsUnused(true)));
+        steps.push((at + 1, Step::OursUnused(false)));
+        steps.push((at + 1, Step::TheirsUnused(false)));
+    }
+    assert_eq!(
+        retire_ends_after(&steps).await,
+        Some(RETIRE_GRACE),
+        "retire took a new deadline after a stream of a refused request"
+    );
+}
+
+/// A stream of a refused request keeps the connection while it is open.
+#[tokio::test(start_paused = true)]
+async fn retire_waits_for_an_unused_stream() {
+    assert_eq!(
+        retire_ends_after(&[(1, Step::TheirsUnused(true))]).await,
+        None
+    );
+    assert_eq!(
+        retire_ends_after(&[
+            (1, Step::OursUnused(true)),
+            (RETIRE_GRACE.as_secs() + 3, Step::OursUnused(false))
+        ])
+        .await,
+        Some(Duration::from_secs(RETIRE_GRACE.as_secs() + 3))
+    );
+}
+
+/// A peer that retries a refused request within the grace does not keep the connection.
+///
+/// Each retry is a lone `Neighbor` that ends at once. The connection has no other
+/// use, so it closes one grace after its first stream.
+#[tokio::test]
+#[traced_test]
+async fn retried_refused_requests_do_not_keep_the_connection() -> Result {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect_back().await?;
+    let topic: TopicId = blake3::hash(b"retried_refused_requests").into();
+    let mut actor = t_actor().await?;
+    actor.add_connection(conn);
+    let request = neighbor_message(topic).message;
+    let retries = async {
+        let mut buffer = Vec::new();
+        for _ in 0..3 * RETIRE_GRACE.as_secs() / 2 {
+            let mut stream = peer_conn.open_uni().await.expect("open stream");
+            wire::StreamHeader::write(topic, &mut stream, &mut buffer, TEST_FRAME_LIMIT)
+                .await
+                .expect("write header");
+            wire::write_message(&mut stream, &request, &mut buffer, TEST_FRAME_LIMIT)
+                .await
+                .expect("write request");
+            stream.finish().expect("finish");
+            tokio::time::sleep(RETIRE_GRACE - Duration::from_secs(2)).await;
+        }
+    };
+    let ended = async {
+        timeout(
+            RETIRE_GRACE + Duration::from_secs(2),
+            actor.connection_tasks.join_next(),
+        )
+        .await
+    };
+    let (_, ended) = tokio::join!(retries, ended);
+    ended.std_context("the retries kept the connection open")?;
+    Ok(())
+}
+
+/// An accepted neighbor request on a lone stream keeps the connection while the stream stays open.
+///
+/// The link carries no traffic for 3 graces, and the stream is its only use.
+#[tokio::test]
+#[traced_test]
+async fn accepted_request_without_traffic_keeps_the_connection() -> Result {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect_back().await?;
+    let topic: TopicId = blake3::hash(b"accepted_without_traffic").into();
+    let mut actor = t_actor().await?;
+    actor.add_connection(conn);
+    let mut buffer = Vec::new();
+    let mut stream = peer_conn.open_uni().await.std_context("open stream")?;
+    wire::StreamHeader::write(topic, &mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
+    let request = neighbor_message(topic).message;
+    wire::write_message(&mut stream, &request, &mut buffer, TEST_FRAME_LIMIT).await?;
+    tokio::time::sleep(RETIRE_GRACE * 3).await;
+    assert!(
+        actor.connection_tasks.try_join_next().is_none(),
+        "the connection closed while the stream was open"
+    );
+    assert!(peer_conn.close_reason().is_none(), "the peer saw a close");
+    Ok(())
+}
+
+/// An accepted neighbor request after a refused one keeps the connection while its stream is open.
+///
+/// The refused request ends at once. The accepted one leaves its stream open for
+/// longer than the grace, and ends it with more traffic. Then the grace starts.
+#[tokio::test]
+#[traced_test]
+async fn accepted_request_after_a_refused_one_keeps_the_connection() -> Result {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect_back().await?;
+    let topic: TopicId = blake3::hash(b"accepted_after_refused").into();
+    let mut actor = t_actor().await?;
+    actor.add_connection(conn);
+    let mut buffer = Vec::new();
+    let request = neighbor_message(topic).message;
+
+    // The refused request: a lone stream that ends.
+    let mut refused = peer_conn.open_uni().await.std_context("open stream")?;
+    wire::StreamHeader::write(topic, &mut refused, &mut buffer, TEST_FRAME_LIMIT).await?;
+    wire::write_message(&mut refused, &request, &mut buffer, TEST_FRAME_LIMIT).await?;
+    refused.finish().std_context("finish")?;
+
+    // The accepted request: its stream stays open.
+    let mut accepted = peer_conn.open_uni().await.std_context("open stream")?;
+    wire::StreamHeader::write(topic, &mut accepted, &mut buffer, TEST_FRAME_LIMIT).await?;
+    wire::write_message(&mut accepted, &request, &mut buffer, TEST_FRAME_LIMIT).await?;
+    tokio::time::sleep(RETIRE_GRACE * 2).await;
+    assert!(
+        actor.connection_tasks.try_join_next().is_none(),
+        "the connection closed while the stream was open"
+    );
+    assert!(peer_conn.close_reason().is_none(), "the peer saw a close");
+
+    let join = join_message(topic, 0).message;
+    wire::write_message(&mut accepted, &join, &mut buffer, TEST_FRAME_LIMIT).await?;
+    accepted.finish().std_context("finish")?;
+    timeout(
+        RETIRE_GRACE + Duration::from_secs(3),
+        actor.connection_tasks.join_next(),
+    )
+    .await
+    .std_context("the connection stayed open after the stream ended")?;
+    Ok(())
 }
 
 /// A retired writer does not disconnect the peer: an empty queue goes, a queued message dials.

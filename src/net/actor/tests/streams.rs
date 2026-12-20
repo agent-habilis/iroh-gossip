@@ -828,3 +828,134 @@ async fn oversized_message_is_dropped() -> Result {
     assert!(!task.is_finished(), "the connection ended");
     Ok(())
 }
+
+/// Reads the streams of one peer stream with `messages` in a receive loop.
+///
+/// Returns how many streams ended and counted as use of the connection.
+async fn recv_uses(messages: &[TopicMessage], topic: TopicId) -> Result<u32> {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect().await?;
+    let (in_event_tx, _in_event_rx) = mpsc::channel(8);
+    let flag = unset_streams();
+    let mut has_streams = flag.subscribe();
+    let mut recv_loop = RecvLoop::new(
+        peer_conn.remote_id(),
+        conn,
+        in_event_tx,
+        TEST_FRAME_LIMIT,
+        unset_flag(),
+        flag,
+    );
+    let _recv = AbortOnDropHandle::new(spawn(async move { recv_loop.run().await }));
+
+    let mut buffer = Vec::new();
+    let mut stream = peer_conn.open_uni().await.std_context("open stream")?;
+    wire::StreamHeader::write(topic, &mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
+    for message in messages {
+        wire::write_message(&mut stream, message, &mut buffer, TEST_FRAME_LIMIT).await?;
+    }
+    timeout(Duration::from_secs(5), has_streams.wait_for(|s| s.open))
+        .await
+        .std_context("the stream was not reported")?
+        .anyerr()?;
+    stream.finish().std_context("finish")?;
+    flag_becomes(&mut has_streams, false).await?;
+    let uses = has_streams.borrow().uses;
+    Ok(uses)
+}
+
+/// A stream of a refused request is no use of the connection, as the receiver sees it.
+#[tokio::test]
+#[traced_test]
+async fn recv_loop_does_not_count_a_lone_neighbor_request() -> Result {
+    let topic: TopicId = blake3::hash(b"recv_lone_neighbor").into();
+    let uses = recv_uses(&[neighbor_message(topic).message], topic).await?;
+    assert_eq!(uses, 0, "the stream of a request counted as use");
+    Ok(())
+}
+
+/// A stream with only a `Disconnect` is the refusal, and no use of the connection.
+#[tokio::test]
+#[traced_test]
+async fn recv_loop_does_not_count_a_lone_disconnect() -> Result {
+    let topic: TopicId = blake3::hash(b"recv_lone_disconnect").into();
+    let uses = recv_uses(&[disconnect_message(topic).message], topic).await?;
+    assert_eq!(uses, 0, "the stream of a refusal counted as use");
+    Ok(())
+}
+
+/// Any other stream is use: a join, or an accepted neighbor that went on to talk.
+#[tokio::test]
+#[traced_test]
+async fn recv_loop_counts_the_other_streams() -> Result {
+    let topic: TopicId = blake3::hash(b"recv_other_streams").into();
+    let join = join_message(topic, 0).message;
+    assert_eq!(recv_uses(&[join.clone()], topic).await?, 1, "a join");
+    let neighbor = neighbor_message(topic).message;
+    assert_eq!(
+        recv_uses(&[neighbor, join], topic).await?,
+        1,
+        "a neighbor and more"
+    );
+    Ok(())
+}
+
+/// Writes `message` with a send loop, and returns how many streams counted as use at the end.
+async fn send_uses(message: ProtoMessage) -> Result<u32> {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect().await?;
+    let mut queue = SendQueue::new(queue::MIN_QUEUE_SIZE);
+    let flag = watch::Sender::new(Streams::new(true));
+    let mut has_streams = flag.subscribe();
+    let _send = AbortOnDropHandle::new(spawn(
+        SendLoop::new(conn, queue.lease(), TEST_FRAME_LIMIT, flag, Vec::new()).run(),
+    ));
+    flag_becomes(&mut has_streams, false).await?;
+
+    assert!(matches!(queue.send(message), Pushed::Queued));
+    let mut stream = peer_conn.accept_uni().await.std_context("accept")?;
+    let mut buffer = BytesMut::new();
+    wire::StreamHeader::read(&mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
+    let read: Option<TopicMessage> =
+        wire::read_message(&mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
+    assert!(read.is_some(), "the message did not go out");
+
+    // A closed queue finishes the stream.
+    queue.close();
+    let end: Option<TopicMessage> =
+        wire::read_message(&mut stream, &mut buffer, TEST_FRAME_LIMIT).await?;
+    assert!(end.is_none(), "the stream did not end");
+    flag_becomes(&mut has_streams, false).await?;
+    let uses = has_streams.borrow().uses;
+    Ok(uses)
+}
+
+/// A stream of a refused request is no use of the connection, as the sender sees it.
+#[tokio::test]
+#[traced_test]
+async fn send_loop_does_not_count_a_lone_neighbor_request() -> Result {
+    let topic: TopicId = blake3::hash(b"send_lone_neighbor").into();
+    let uses = send_uses(neighbor_message(topic)).await?;
+    assert_eq!(uses, 0, "the stream of a request counted as use");
+    Ok(())
+}
+
+/// A stream with only a `Disconnect` is the refusal, and no use of the connection.
+#[tokio::test]
+#[traced_test]
+async fn send_loop_does_not_count_a_lone_disconnect() -> Result {
+    let topic: TopicId = blake3::hash(b"send_lone_disconnect").into();
+    let uses = send_uses(disconnect_message(topic)).await?;
+    assert_eq!(uses, 0, "the stream of a refusal counted as use");
+    Ok(())
+}
+
+/// Any other stream is use.
+#[tokio::test]
+#[traced_test]
+async fn send_loop_counts_the_other_streams() -> Result {
+    let topic: TopicId = blake3::hash(b"send_other_streams").into();
+    let uses = send_uses(join_message(topic, 0)).await?;
+    assert_eq!(uses, 1, "a join");
+    Ok(())
+}

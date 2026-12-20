@@ -332,6 +332,14 @@ fn disconnect_message(topic: TopicId) -> ProtoMessage {
     }
 }
 
+/// Returns a low priority `Neighbor` request for `topic`, which the peer can refuse.
+fn neighbor_message(topic: TopicId) -> ProtoMessage {
+    ProtoMessage {
+        topic,
+        message: TopicMessage::Swarm(proto::hyparview::Message::test_neighbor()),
+    }
+}
+
 /// Accepts the peer's next stream and reads its first message.
 async fn read_next_message(conn: &Connection) -> Result<(TopicId, TopicMessage)> {
     let mut stream = conn.accept_uni().await.std_context("accept stream")?;

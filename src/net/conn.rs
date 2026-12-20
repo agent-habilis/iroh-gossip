@@ -102,7 +102,7 @@ pub(super) fn task_output<T>(res: Result<T, task::JoinError>) -> Option<T> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Streams {
     pub(super) open: bool,
-    uses: u32,
+    pub(super) uses: u32,
 }
 
 impl Streams {
