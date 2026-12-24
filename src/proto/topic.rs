@@ -391,7 +391,7 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
         }
         // Note that this is a no-op because plumtree::handle(NeighborUp | NeighborDown)
         // above does not emit any OutEvents.
-        self.outbox.extend(io.drain(..));
+        self.outbox.append(&mut io);
 
         // Update sent message counter
         self.stats.messages_sent += self
