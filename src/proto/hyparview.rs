@@ -2747,8 +2747,9 @@ mod tests {
     /// The count of the peer data that a node with 2 neighbors tells the application, and of the peer data in the
     /// messages that it sends. It has data of its own, receives each message kind, joins 2 peers, and then each of its timers ends.
     fn peer_data_told_and_sent(carry: bool) -> (usize, usize) {
-        use crate::proto::{InEvent, Message as TopicMessage, OutEvent, State, TopicId};
         use n0_future::time::Instant;
+
+        use crate::proto::{InEvent, Message as TopicMessage, OutEvent, State, TopicId};
 
         let topic = TopicId::from([0u8; 32]);
         let own = PeerData::new(vec![9]);
