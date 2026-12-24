@@ -209,6 +209,38 @@ pub enum Message<PI> {
     Disconnect(Disconnect),
 }
 
+impl<PI> Message<PI> {
+    /// The message without the data of the peers that it names.
+    pub(super) fn without_peer_data(self) -> Self {
+        let without = |nodes: Vec<PeerInfo<PI>>| {
+            nodes
+                .into_iter()
+                .map(|peer| PeerInfo { data: None, ..peer })
+                .collect()
+        };
+        match self {
+            Self::Join(_) => Self::Join(None),
+            Self::ForwardJoin(ForwardJoin { peer, ttl }) => Self::ForwardJoin(ForwardJoin {
+                peer: PeerInfo { data: None, ..peer },
+                ttl,
+            }),
+            Self::Shuffle(Shuffle { origin, nodes, ttl }) => Self::Shuffle(Shuffle {
+                origin,
+                nodes: without(nodes),
+                ttl,
+            }),
+            Self::ShuffleReply(ShuffleReply { nodes }) => Self::ShuffleReply(ShuffleReply {
+                nodes: without(nodes),
+            }),
+            Self::Neighbor(Neighbor { priority, data: _ }) => Self::Neighbor(Neighbor {
+                priority,
+                data: None,
+            }),
+            Self::Disconnect(details) => Self::Disconnect(details),
+        }
+    }
+}
+
 /// The time-to-live for this message.
 ///
 /// Each time a message is forwarded, the `Ttl` is decreased by 1. If the `Ttl` reaches 0, it
@@ -2677,6 +2709,120 @@ mod tests {
         assert!(!b.passive_view.contains(&2));
         assert!(!b.peer_data.contains_key(&2));
         assert!(b.passive_view.contains(&4));
+    }
+
+    /// Each message kind with data of a peer in each place that has one.
+    fn messages_with_data() -> Vec<Message<u64>> {
+        let peer = |id: u64| PeerInfo {
+            id,
+            data: Some(PeerData::new(vec![1, 2, 3])),
+        };
+        vec![
+            Message::Join(peer(5).data),
+            Message::ForwardJoin(ForwardJoin {
+                peer: peer(6),
+                ttl: Ttl(3),
+            }),
+            Message::Shuffle(Shuffle {
+                origin: 7,
+                nodes: vec![peer(8), peer(9)],
+                ttl: Ttl(3),
+            }),
+            Message::Shuffle(Shuffle {
+                origin: 7,
+                nodes: vec![peer(8), peer(9)],
+                ttl: Ttl(0),
+            }),
+            Message::ShuffleReply(ShuffleReply {
+                nodes: vec![peer(10), peer(11)],
+            }),
+            Message::Neighbor(Neighbor {
+                priority: Priority::High,
+                data: peer(5).data,
+            }),
+            disconnect(true, false),
+        ]
+    }
+
+    /// The count of the peer data that a node with 2 neighbors tells the application, and of the peer data in the
+    /// messages that it sends. It has data of its own, receives each message kind, joins 2 peers, and then each of its timers ends.
+    fn peer_data_told_and_sent(carry: bool) -> (usize, usize) {
+        use crate::proto::{InEvent, Message as TopicMessage, OutEvent, State, TopicId};
+        use n0_future::time::Instant;
+
+        let topic = TopicId::from([0u8; 32]);
+        let own = PeerData::new(vec![9]);
+        let rng = ChaCha12Rng::seed_from_u64(1);
+        let node = State::new(1u64, own, Default::default(), rng);
+        let mut node = if carry {
+            node
+        } else {
+            node.without_peer_data()
+        };
+        let join = |peer: u64| InEvent::Command(topic, topic::Command::Join(vec![peer]));
+        let from = |peer: u64, message: Message<u64>| {
+            let message = topic::Message::Swarm(message);
+            InEvent::RecvMessage(peer, TopicMessage { topic, message })
+        };
+        let neighbor = Neighbor {
+            priority: Priority::High,
+            data: None,
+        };
+        let mut events = vec![join(12)];
+        events.extend([2, 3].map(|peer| from(peer, Message::Neighbor(neighbor.clone()))));
+        events.extend(
+            messages_with_data()
+                .into_iter()
+                .map(|message| from(2, message)),
+        );
+        events.push(InEvent::UpdatePeerData(PeerData::new(vec![9, 9])));
+        events.push(join(13));
+
+        let mut out: Vec<OutEvent<u64>> = Vec::new();
+        for event in events {
+            out.extend(node.handle(event, Instant::now(), None));
+        }
+        let timers: Vec<_> = out
+            .iter()
+            .filter_map(|event| match event {
+                OutEvent::ScheduleTimer(_, timer) => Some(timer.clone()),
+                _ => None,
+            })
+            .collect();
+        for timer in timers {
+            out.extend(node.handle(InEvent::TimerExpired(timer), Instant::now(), None));
+        }
+
+        let with_data = |nodes: &[PeerInfo<u64>]| nodes.iter().filter(|p| p.data.is_some()).count();
+        let told = out
+            .iter()
+            .filter(|event| matches!(event, OutEvent::PeerData(..)));
+        let sent = out.iter().map(|event| match event {
+            OutEvent::SendMessage(_, TopicMessage { message, .. }) => match message {
+                topic::Message::Swarm(Message::Join(data)) => usize::from(data.is_some()),
+                topic::Message::Swarm(Message::ForwardJoin(forward)) => {
+                    usize::from(forward.peer.data.is_some())
+                }
+                topic::Message::Swarm(Message::Shuffle(shuffle)) => with_data(&shuffle.nodes),
+                topic::Message::Swarm(Message::ShuffleReply(reply)) => with_data(&reply.nodes),
+                topic::Message::Swarm(Message::Neighbor(neighbor)) => {
+                    usize::from(neighbor.data.is_some())
+                }
+                topic::Message::Swarm(Message::Disconnect(_)) | topic::Message::Gossip(_) => 0,
+            },
+            _ => 0,
+        });
+        (told.count(), sent.sum())
+    }
+
+    #[test]
+    fn a_node_without_peer_data_tells_none_and_sends_none() {
+        assert_eq!(peer_data_told_and_sent(false), (0, 0));
+        let (told, sent) = peer_data_told_and_sent(true);
+        assert!(
+            told > 0 && sent > 0,
+            "the messages of this test carry data: told {told}, sent {sent}"
+        );
     }
 
     fn forward_joins_of(io: &Io, joiner: u64) -> Vec<u64> {
