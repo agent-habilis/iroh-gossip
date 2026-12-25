@@ -279,8 +279,16 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
     /// Carry no [`PeerData`]: the node tells none of its own, and it drops the data in each message
     /// that it receives, so it keeps none, passes none on and emits none.
     ///
-    /// The layout of the messages stays the same. Call this before the first topic is joined.
+    /// The layout of the messages stays the same.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a topic is joined already: that topic holds the data that it took before.
     pub fn without_peer_data(mut self) -> Self {
+        assert!(
+            self.states.is_empty(),
+            "without_peer_data must be called before the first topic is joined"
+        );
         self.carries_peer_data = false;
         self
     }
@@ -517,6 +525,24 @@ mod tests {
         state
             .handle(InEvent::Command(topic, command), Instant::now(), None)
             .collect()
+    }
+
+    #[test]
+    #[should_panic(expected = "before the first topic is joined")]
+    fn a_state_with_a_topic_cannot_drop_its_peer_data() {
+        let mut state = test_state();
+        command(
+            &mut state,
+            TopicId::from([1u8; 32]),
+            Command::Join(Vec::new()),
+        );
+        let _ = state.without_peer_data();
+    }
+
+    #[test]
+    fn a_state_without_a_topic_can_drop_its_peer_data() {
+        let state = test_state().without_peer_data();
+        assert!(!state.carries_peer_data);
     }
 
     fn shuffle_reply(topic: TopicId) -> Message<u64> {
