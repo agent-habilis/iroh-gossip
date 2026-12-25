@@ -112,6 +112,17 @@ impl<PI> Message<PI> {
     }
 }
 
+impl<PI> Message<PI> {
+    /// The message without the data of the peers that it names.
+    fn without_peer_data(self) -> Self {
+        let message = match self.message {
+            topic::Message::Swarm(message) => topic::Message::Swarm(message.without_peer_data()),
+            topic::Message::Gossip(message) => topic::Message::Gossip(message),
+        };
+        Self { message, ..self }
+    }
+}
+
 impl<PI: Serialize> Message<PI> {
     pub(crate) fn postcard_header_size() -> usize {
         // We create a message that has no payload (gossip::Message::Prune), calculate the encoded size,
@@ -228,6 +239,8 @@ impl<PI> From<InEvent<PI>> for InEventMapped<PI> {
 pub struct State<PI, R> {
     me: PI,
     me_data: PeerData,
+    /// See [`Self::without_peer_data`].
+    carries_peer_data: bool,
     config: Config,
     rng: R,
     states: HashMap<TopicId, topic::State<PI, R>>,
@@ -254,12 +267,30 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
         Self {
             me,
             me_data,
+            carries_peer_data: true,
             config,
             rng,
             states: Default::default(),
             outbox: Default::default(),
             peer_topics: Default::default(),
         }
+    }
+
+    /// Carry no [`PeerData`]: the node tells none of its own, and it drops the data in each message
+    /// that it receives, so it keeps none, passes none on and emits none.
+    ///
+    /// The layout of the messages stays the same.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a topic is joined already: that topic holds the data that it took before.
+    pub fn without_peer_data(mut self) -> Self {
+        assert!(
+            self.states.is_empty(),
+            "without_peer_data must be called before the first topic is joined"
+        );
+        self.carries_peer_data = false;
+        self
     }
 
     /// Get a reference to the node's [`PeerIdentity`]
@@ -312,6 +343,17 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
     ) -> impl Iterator<Item = OutEvent<PI>> + '_ + use<'_, PI, R> {
         trace!("in : {event:?}");
 
+        let event = match event {
+            event if self.carries_peer_data => event,
+            InEvent::RecvMessage(from, message) => {
+                InEvent::RecvMessage(from, message.without_peer_data())
+            }
+            InEvent::UpdatePeerData(_) => return self.outbox.drain(..),
+            event @ (InEvent::Command(..)
+            | InEvent::TimerExpired(_)
+            | InEvent::PeerDisconnected(_)
+            | InEvent::DialFailed(_)) => event,
+        };
         let event: InEventMapped<PI> = event.into();
 
         match event {
@@ -321,7 +363,7 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
                     if let hash_map::Entry::Vacant(e) = self.states.entry(topic) {
                         e.insert(topic::State::with_rng(
                             self.me,
-                            Some(self.me_data.clone()),
+                            self.carries_peer_data.then(|| self.me_data.clone()),
                             self.config.clone(),
                             R::from_rng(&mut self.rng),
                         ));
@@ -483,6 +525,24 @@ mod tests {
         state
             .handle(InEvent::Command(topic, command), Instant::now(), None)
             .collect()
+    }
+
+    #[test]
+    #[should_panic(expected = "before the first topic is joined")]
+    fn a_state_with_a_topic_cannot_drop_its_peer_data() {
+        let mut state = test_state();
+        command(
+            &mut state,
+            TopicId::from([1u8; 32]),
+            Command::Join(Vec::new()),
+        );
+        let _ = state.without_peer_data();
+    }
+
+    #[test]
+    fn a_state_without_a_topic_can_drop_its_peer_data() {
+        let state = test_state().without_peer_data();
+        assert!(!state.carries_peer_data);
     }
 
     fn shuffle_reply(topic: TopicId) -> Message<u64> {
