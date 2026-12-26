@@ -383,6 +383,10 @@ pub enum Event {
     /// We received a gossip message for this topic.
     Received(Message),
     /// We missed some messages because our [`GossipReceiver`] was not progressing fast enough.
+    ///
+    /// Only messages are lost. The [`Event::NeighborUp`] and [`Event::NeighborDown`] events that
+    /// follow bring the subscriber to the current neighbors, so the ones that it missed are made up
+    /// for.
     Lagged,
 }
 
