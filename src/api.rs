@@ -382,7 +382,11 @@ pub enum Event {
     NeighborDown(EndpointId),
     /// We received a gossip message for this topic.
     Received(Message),
-    /// We missed some messages because our [`GossipReceiver`] was not progressing fast enough.
+    /// We missed some events because our [`GossipReceiver`] was not progressing fast enough.
+    ///
+    /// The [`Event::NeighborUp`] and [`Event::NeighborDown`] events that follow bring the subscriber
+    /// to the current neighbors. What came and went among the missed events is not told: a missed
+    /// message, a link that started and ended, and a link that ended and started again.
     Lagged,
 }
 

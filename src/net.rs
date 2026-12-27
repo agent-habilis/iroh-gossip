@@ -24,7 +24,7 @@ use n0_future::{
 };
 use rand::{rngs::StdRng, SeedableRng};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, error_span, trace, warn, Instrument};
 
@@ -950,25 +950,14 @@ impl Actor {
                     command_rx_keys,
                     ..
                 } = Self::topic_state(&mut self.topics, self.topic_event_capacity, topic_id);
-                let mut sender_dead = false;
-                if !neighbors.is_empty() {
-                    for neighbor in neighbors.iter() {
-                        if let Err(_err) = tx.try_send(Event::NeighborUp(*neighbor)).await {
-                            sender_dead = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !sender_dead {
-                    let subscriber_fut = topic_subscriber_loop(tx, event_sender.subscribe());
-                    let fut = async move {
-                        subscriber_fut.await;
-                        topic_id
-                    };
-                    self.topic_event_forwarders
-                        .spawn(fut.instrument(tracing::Span::current()));
-                }
+                let subscriber_fut =
+                    topic_subscriber_loop(tx, event_sender.subscribe(), neighbors.subscribe());
+                let fut = async move {
+                    subscriber_fut.await;
+                    topic_id
+                };
+                self.topic_event_forwarders
+                    .spawn(fut.instrument(tracing::Span::current()));
                 let command_rx = TopicCommandStream::new(topic_id, Box::pin(rx.into_stream()));
                 let key = self.command_rx.insert(command_rx);
                 command_rx_keys.insert(key);
@@ -1242,12 +1231,12 @@ impl Actor {
                     } = state;
                     match &event {
                         ProtoEvent::NeighborUp(neighbor) => {
-                            neighbors.insert(*neighbor);
+                            neighbors.send_modify(|set| _ = set.insert(*neighbor));
                             isolation.neighbors_changed(true, now);
                         }
                         ProtoEvent::NeighborDown(neighbor) => {
-                            neighbors.remove(neighbor);
-                            isolation.neighbors_changed(!neighbors.is_empty(), now);
+                            neighbors.send_modify(|set| _ = set.remove(neighbor));
+                            isolation.neighbors_changed(!neighbors.borrow().is_empty(), now);
                         }
                         _ => {}
                     }
@@ -1559,7 +1548,9 @@ impl Default for PeerState {
 
 #[derive(Debug)]
 struct TopicState {
-    neighbors: BTreeSet<EndpointId>,
+    /// The neighbors now. It changes before the event of the change goes to `event_sender`, so a
+    /// subscriber that missed events finds here at least what it missed.
+    neighbors: watch::Sender<BTreeSet<EndpointId>>,
     isolation: Isolation,
     event_sender: broadcast::Sender<ProtoEvent>,
     /// Keys identifying command receivers in [`Actor::command_rx`].
@@ -1594,7 +1585,7 @@ impl TopicState {
 
     #[cfg(test)]
     fn joined(&self) -> bool {
-        !self.neighbors.is_empty()
+        !self.neighbors.borrow().is_empty()
     }
 }
 
@@ -1726,26 +1717,50 @@ fn decode_peer_data(peer_data: &PeerData) -> Result<AddrInfo, postcard::Error> {
     Ok(info)
 }
 
+/// Sends the events of a topic to one subscriber, until the topic or the subscriber ends.
+///
+/// `known` is what the events that the subscriber got add up to. The events of a topic are the
+/// changes of `neighbors`, but a subscriber does not see each of them: not those from before it
+/// subscribed, and not those that it missed because it read too slowly ([`Event::Lagged`]). In both
+/// cases it gets the difference to the neighbors of the topic. An event of the queue that the
+/// difference had already is not sent again.
 async fn topic_subscriber_loop(
     sender: irpc::channel::mpsc::Sender<Event>,
     mut topic_events: broadcast::Receiver<ProtoEvent>,
+    neighbors: watch::Receiver<BTreeSet<EndpointId>>,
 ) {
+    let mut known = BTreeSet::new();
+    let mut out = catch_up(&mut known, &neighbors.borrow());
     loop {
+        for event in out.drain(..) {
+            if sender.send(event).await.is_err() {
+                return;
+            }
+        }
         tokio::select! {
            biased;
-           msg = topic_events.recv() => {
-               let event = match msg {
-                   Err(broadcast::error::RecvError::Closed) => break,
-                   Err(broadcast::error::RecvError::Lagged(_)) => Event::Lagged,
-                   Ok(event) => event.into(),
-               };
-               if sender.send(event).await.is_err() {
-                   break;
+           msg = topic_events.recv() => match msg {
+               Err(broadcast::error::RecvError::Closed) => break,
+               Err(broadcast::error::RecvError::Lagged(_)) => {
+                   out.push(Event::Lagged);
+                   out.extend(catch_up(&mut known, &neighbors.borrow()));
                }
-           }
+               Ok(ProtoEvent::NeighborUp(peer)) if !known.insert(peer) => {}
+               Ok(ProtoEvent::NeighborDown(peer)) if !known.remove(&peer) => {}
+               Ok(event) => out.push(event.into()),
+           },
            _ = sender.closed() => break,
         }
     }
+}
+
+/// The events that turn the neighbors in `known` into the ones in `current`.
+fn catch_up(known: &mut BTreeSet<EndpointId>, current: &BTreeSet<EndpointId>) -> Vec<Event> {
+    let gone = known.difference(current).copied().map(Event::NeighborDown);
+    let new = current.difference(known).copied().map(Event::NeighborUp);
+    let events = gone.chain(new).collect();
+    known.clone_from(current);
+    events
 }
 
 /// A stream of commands for a gossip subscription.
@@ -6519,6 +6534,117 @@ pub(crate) mod tests {
                 "round {round}: (neighbor_up, neighbor_down) of both peers"
             );
         }
+    }
+
+    /// When the queue of a subscriber overflows, next to the two links that change.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Overflow {
+        /// The events of the links are lost.
+        AfterTheLinks,
+        /// Only messages are lost.
+        BeforeTheLinks,
+        /// The events of the links are lost, and the subscriber has read nothing yet.
+        BeforeTheFirstRead,
+    }
+
+    /// The events that wait for a subscriber, without the messages.
+    async fn link_events(events: &mut GossipReceiver) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        while let Ok(event) = timeout(Duration::from_millis(200), events.next()).await {
+            let event = event.expect("the subscription is open")?;
+            if !matches!(event, Event::Received(_)) {
+                out.push(event);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ends the link of one peer, starts the link of another one, and overflows the queue of a
+    /// subscriber. The events that the subscriber reads must add up to the neighbors of the topic:
+    /// each peer comes one time, and only a peer that came can leave.
+    async fn the_links_add_up_after(overflow: Overflow) -> Result {
+        let mut rig = Rig::new(41, 3).await?;
+        let [stays, leaves, comes] = [0, 1, 2].map(|peer: usize| rig.peers[peer].id);
+        let now = Instant::now();
+        let gone = |peer| InEvent::PeerDisconnected(peer);
+        rig.actor.handle_in_event(gone(comes), now).await;
+
+        let (rpc_tx, mut rpc_rx) = mpsc::channel(1);
+        let api = GossipApi::local(rpc_tx);
+        let topic = rig.topic;
+        let subscribed = spawn(async move { api.subscribe(topic, Vec::new()).await });
+        let request = rpc_rx.recv().await.expect("the request to subscribe");
+        let (_sender, mut events) = subscribed.await.std_context("subscribe")??.split();
+        rig.actor.handle_rpc_msg(request, now).await;
+        let mut read = Vec::new();
+        if overflow != Overflow::BeforeTheFirstRead {
+            read = link_events(&mut events).await?;
+            assert_eq!(read.len(), 2, "a new subscriber hears of each neighbor");
+        }
+
+        // The subscriber does not run until it is read below.
+        let links_first = overflow != Overflow::BeforeTheLinks;
+        for links in [links_first, !links_first] {
+            if links {
+                rig.actor.handle_in_event(gone(leaves), now).await;
+                let join = InEvent::RecvMessage(comes, join_for_test(topic));
+                rig.actor.handle_in_event(join, now).await;
+                continue;
+            }
+            for _ in 0..=TOPIC_EVENT_CAP {
+                let message = ProtoEvent::Received(proto::plumtree::GossipEvent {
+                    content: Bytes::from_static(b"message"),
+                    delivered_from: stays,
+                    scope: proto::DeliveryScope::Neighbors,
+                });
+                let sent = rig.actor.topics[&topic].event_sender.send(message);
+                sent.std_context("a subscriber is there")?;
+            }
+        }
+        read.extend(link_events(&mut events).await?);
+
+        assert!(
+            read.contains(&Event::Lagged),
+            "no event was lost, so this test shows nothing: {read:?}"
+        );
+        let mut known = BTreeSet::new();
+        for event in &read {
+            match event {
+                Event::NeighborUp(peer) => assert!(known.insert(*peer), "came again: {read:?}"),
+                Event::NeighborDown(peer) => assert!(known.remove(peer), "never came: {read:?}"),
+                Event::Received(_) | Event::Lagged => {}
+            }
+        }
+        assert_eq!(
+            known,
+            BTreeSet::from([stays, comes]),
+            "the subscriber knows other neighbors than the topic has"
+        );
+        Ok(())
+    }
+
+    /// A subscriber that reads too slowly misses events, and the end or the start of a link can be
+    /// among them. Nobody sends it again. The subscriber still hears of the peer that left and of
+    /// the peer that came.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_subscriber_that_missed_the_events_of_two_links_still_hears_of_them() -> Result {
+        the_links_add_up_after(Overflow::AfterTheLinks).await
+    }
+
+    /// The events of the links wait in the queue behind the lost messages. The subscriber hears of
+    /// each link one time.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_subscriber_that_missed_messages_hears_of_each_link_one_time() -> Result {
+        the_links_add_up_after(Overflow::BeforeTheLinks).await
+    }
+
+    /// The neighbors change between the request to subscribe and the first read.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_subscriber_that_missed_events_at_its_start_knows_the_neighbors() -> Result {
+        the_links_add_up_after(Overflow::BeforeTheFirstRead).await
     }
 
     /// The events that a subscriber, which has not read yet, misses after `sent` events on a topic of
