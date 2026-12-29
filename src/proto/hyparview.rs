@@ -3770,48 +3770,55 @@ mod tests {
         count
     }
 
-    /// A walk that ends at the contact node adopts nobody: the contact holds the joiner already.
-    /// In a small mesh every walk of the full length can end there.
+    /// The bounds of the joins of one mesh: the number of members, the most messages of one join,
+    /// the `Disconnect` messages of all the joins, and the joins that do not end.
     ///
-    /// A join may not cost more than it did. The bounds are what the commit before the rule of the
-    /// contact node gave on the same seeds: the messages of the worst join, the `Disconnect`
-    /// messages of all joins, and the joins that do not end. That commit loses 208 of 10 000 joins
-    /// in the clique of 3 members and 204 in the built mesh of 3.
+    /// The messages and the `Disconnect` messages are bounded by what the commit before the rule
+    /// of the contact node gave on the same seeds. The joins that do not end are the exact count.
+    /// They are all in the hand-set clique of 8 members, where every view is full, a state that
+    /// the protocol did not build in the other mesh. In the first such join (seed 54) the members
+    /// exchange `Neighbor` with low priority (2467 of 5001 messages), `Disconnect` and
+    /// `ShuffleReply` (1237 each) among each other; the joiner takes part in 17.
+    type Bounds = (u32, usize, u64, u64);
+
+    const CLIQUE: [Bounds; 4] = [
+        (2, 22, 0, 0),
+        (3, 31, 0, 0),
+        (5, 77, 45_061, 0),
+        (8, 140, 75_517, 26),
+    ];
+    const BUILT: [Bounds; 4] = [
+        (2, 22, 0, 0),
+        (3, 31, 0, 0),
+        (5, 80, 21_944, 0),
+        (8, 106, 59_933, 0),
+    ];
+
+    fn assert_joins(count: &JoinCount, cell: &str, worst: usize, endless: u64) {
+        assert_eq!(count.lost, 0, "{cell}: lost joins");
+        assert!(
+            count.worst_messages <= worst,
+            "{cell}: one join sent {} messages, the bound is {worst}",
+            count.worst_messages
+        );
+        assert_eq!(count.endless, endless, "{cell}: joins that did not end");
+    }
+
+    /// A walk that ends at the contact node adopts nobody: the contact holds the joiner already.
+    /// In a small mesh every walk of the full length can end there. The commit before the rule of
+    /// the contact node loses 208 of 10 000 joins in the clique of 3 members and 204 in the built
+    /// mesh of 3.
     #[test]
     fn a_joiner_that_asks_a_contact_node_gets_a_member_neighbor() {
-        // (members, the most messages of one join, the `Disconnect` messages of all the joins,
-        // the joins that do not end).
-        const CLIQUE: [(u32, usize, u64, u64); 4] = [
-            (2, 22, 0, 0),
-            (3, 31, 0, 0),
-            (5, 77, 45_061, 60),
-            (8, 140, 75_517, 139),
-        ];
-        const BUILT: [(u32, usize, u64, u64); 4] = [
-            (2, 22, 0, 0),
-            (3, 31, 0, 0),
-            (5, 80, 21_944, 0),
-            (8, 106, 59_933, 0),
-        ];
         for (mesh, bounds) in [(Mesh::Clique, CLIQUE), (Mesh::Built, BUILT)] {
             for (members, worst, disconnects, endless) in bounds {
                 let count = count_lost_joins(members, mesh, false);
                 let cell = format!("{mesh:?} mesh of {members} members");
-                assert_eq!(count.lost, 0, "{cell}: lost joins");
-                assert!(
-                    count.worst_messages <= worst,
-                    "{cell}: one join sent {} messages, the bound is {worst}",
-                    count.worst_messages
-                );
+                assert_joins(&count, &cell, worst, endless);
                 assert!(
                     count.disconnects <= disconnects,
                     "{cell}: {} disconnects, the bound is {disconnects}",
                     count.disconnects
-                );
-                assert!(
-                    count.endless <= endless,
-                    "{cell}: {} joins did not end, the bound is {endless}",
-                    count.endless
                 );
             }
         }
@@ -3822,13 +3829,13 @@ mod tests {
     /// peer.
     #[test]
     fn a_contact_node_that_holds_an_uncounted_peer_introduces_the_joiner_to_a_member() {
-        for mesh in [Mesh::Clique, Mesh::Built] {
-            for members in [2, 3, 5, 8] {
+        for (mesh, bounds) in [(Mesh::Clique, CLIQUE), (Mesh::Built, BUILT)] {
+            for (members, worst, _, endless) in bounds {
                 let count = count_lost_joins(members, mesh, true);
-                assert_eq!(
-                    count.lost, 0,
-                    "{mesh:?} mesh of {members} members and an uncounted peer: lost joins"
-                );
+                let cell = format!("{mesh:?} mesh of {members} members and an uncounted peer");
+                // 1 join more than without the uncounted peer does not end in the clique of 8.
+                let endless = endless + u64::from(endless > 0);
+                assert_joins(&count, &cell, worst, endless);
             }
         }
     }
