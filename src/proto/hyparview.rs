@@ -799,7 +799,24 @@ where
         }
         let ttl = self.config.active_walk_ttl();
         let peer_info = PeerInfo { id: peer, data };
+        // One counted member gets a walk that is at its end already, so that it adopts the joiner
+        // at once. A walk of the full length can end at this node, which holds the joiner and
+        // adopts nobody, and in a small mesh every walk can do so. The pick is among the counted
+        // peers: a walk that ends at an uncounted peer gives the joiner no member. The candidates
+        // are in the order of the active view, so the pick depends on the seed alone.
+        let counted: Vec<PI> = self
+            .active_view
+            .iter_without(&peer)
+            .filter(|node| !self.uncounted.contains(node))
+            .copied()
+            .collect();
+        let introduced = counted.choose(&mut self.rng).copied();
         for node in self.active_view.iter_without(&peer) {
+            let ttl = if introduced == Some(*node) {
+                Ttl(0)
+            } else {
+                ttl
+            };
             let message = Message::ForwardJoin(ForwardJoin {
                 peer: peer_info.clone(),
                 ttl,
