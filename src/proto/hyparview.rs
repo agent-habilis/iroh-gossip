@@ -1021,10 +1021,13 @@ where
             return;
         };
         // Data that another peer passes on only fills a gap: only the peer itself changes it.
+        // The data that we hold is told again each time it is heard, from any peer: the address
+        // lookup drops what it does not hear of.
         let from_itself = self.sender == Some(peer_info.id);
         let stored = self.peer_data.get(&peer_info.id);
         let is_new = stored.is_none();
-        if stored == Some(&data) || !from_itself && (!is_new || data.as_bytes().is_empty()) {
+        let is_same = stored == Some(&data);
+        if !from_itself && !is_same && (!is_new || data.as_bytes().is_empty()) {
             return;
         }
         if !data.as_bytes().is_empty() {
