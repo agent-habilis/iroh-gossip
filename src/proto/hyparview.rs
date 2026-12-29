@@ -420,6 +420,8 @@ pub struct State<PI, RG = ThreadRng> {
     /// `pending_neighbor_requests`. The entry stays, so that their connection does, but a request
     /// with high priority from such a peer is not read as the answer to it.
     evicted: HashSet<PI>,
+    /// The last request of a refill with high priority: its peer and its id.
+    high_ask: Option<(PI, u64)>,
     /// The id of the next neighbor request
     next_neighbor_request: u64,
     /// Joins awaiting their one retry, limited to the retained bootstrap peers.
@@ -477,6 +479,7 @@ where
             pending_neighbor_requests: Default::default(),
             evicted: Default::default(),
             next_neighbor_request: 0,
+            high_ask: None,
             pending_joins: Default::default(),
             next_join: 0,
             peer_data: Default::default(),
@@ -1264,6 +1267,11 @@ where
             true => Priority::High,
             false => Priority::Low,
         };
+        // Each ask with high priority makes a full peer drop a link, and 1 link is enough. The
+        // timer of the ask that is in flight asks the next peer.
+        if priority == Priority::High && self.high_ask_in_flight() {
+            return;
+        }
         // A short node always refills with a limit.
         if self.refill == RefillLimit::Automatic && priority == Priority::Low && self.is_short() {
             self.refill = RefillLimit::Requests(MAX_REQUESTS_PER_REFILL);
@@ -1287,6 +1295,9 @@ where
             }
             return;
         };
+        if priority == Priority::High {
+            self.high_ask = Some((node, self.next_neighbor_request));
+        }
         self.send_neighbor(node, priority, io);
         if let RefillLimit::Requests(left) = &mut self.refill {
             *left -= 1;
@@ -1304,6 +1315,7 @@ where
         // The answer of a peer that we left can come late, on a slow dial. The entry stays, so
         // that it is read as an answer and not as a request that ends the leave.
         if self.left.contains(&peer) {
+            self.refill_active_from_passive(&[], io);
             return;
         }
         if self.pending_neighbor_requests.get(&peer) == Some(&id) {
@@ -1311,7 +1323,18 @@ where
             self.passive_view.remove(&peer);
             self.forget_peer(&peer);
             self.refill_active_from_passive(&[], io);
+        } else if self.high_ask == Some((peer, id)) && self.counted_active_len() == 0 {
+            // The ask ended with no link and nothing asked since, as after a refusal.
+            self.refill_active_from_passive(&[&peer], io);
         }
+    }
+
+    /// Whether a refill ask with high priority still waits for its answer. The ask of a peer
+    /// that we left does not count.
+    fn high_ask_in_flight(&self) -> bool {
+        self.high_ask.is_some_and(|(peer, id)| {
+            self.pending_neighbor_requests.get(&peer) == Some(&id) && !self.left.contains(&peer)
+        })
     }
 
     fn remove_active_by_index(
