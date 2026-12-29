@@ -45,6 +45,13 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 /// The most peers for which we keep the data that others pass on.
 const MAX_PEER_DATA: usize = 1024;
 
+/// How long past its timeout the request of a left peer stays, so that a late answer is not read
+/// as a request.
+///
+/// The net layer sets no limit for a dial, so the one of QUIC ends it: `max_idle_timeout` of the
+/// transport config, 30 s by default in noq, which iroh keeps.
+const LATE_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Delay before the one retry of a Join requested by the caller.
 ///
 /// Allow time for a first dial and the reply, including over a relay.
@@ -118,6 +125,8 @@ pub enum Timer<PI> {
     ///
     /// The id tells it from the timer of an earlier `Neighbor` to the same peer.
     PendingNeighborRequest(PI, u64),
+    /// The end of the request of a left peer, see `LATE_ANSWER_TIMEOUT`.
+    LeftNeighborRequest(PI, u64),
     /// The one retry of an unanswered Join, with its request id.
     RetryJoin(PI, u64),
 }
@@ -504,6 +513,11 @@ where
                 Timer::DoMaintenance => self.handle_maintenance_timer(io),
                 Timer::PendingNeighborRequest(peer, id) => {
                     self.handle_pending_neighbor_timer(peer, id, io)
+                }
+                Timer::LeftNeighborRequest(peer, id) => {
+                    if self.pending_neighbor_requests.get(&peer) == Some(&id) {
+                        self.end_request(&peer);
+                    }
                 }
                 Timer::RetryJoin(peer, id) => {
                     if self.pending_joins.get(&peer) == Some(&id) {
@@ -1323,6 +1337,10 @@ where
         // The answer of a peer that we left can come late, on a slow dial. The entry stays, so
         // that it is read as an answer and not as a request that ends the leave.
         if self.left.contains(&peer) {
+            if self.pending_neighbor_requests.get(&peer) == Some(&id) {
+                let timer = Timer::LeftNeighborRequest(peer, id);
+                io.schedule(LATE_ANSWER_TIMEOUT, timer);
+            }
             self.refill_active_from_passive(&[], io);
             return;
         }
