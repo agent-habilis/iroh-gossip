@@ -832,9 +832,9 @@ impl IO<PublicKey> for ActorIO<'_> {
             ProtoEvent::NeighborUp(peer) => {
                 handles.neighbors.send_modify(|set| _ = set.insert(*peer))
             }
-            ProtoEvent::NeighborDown(peer) => {
-                handles.neighbors.send_modify(|set| _ = set.remove(peer))
-            }
+            ProtoEvent::NeighborDown(peer) => handles
+                .neighbors
+                .send_modify(|set| _ = set.shift_remove(peer)),
             _ => {}
         }
         handles.events.send(event).ok();

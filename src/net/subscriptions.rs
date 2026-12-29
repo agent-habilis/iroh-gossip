@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use indexmap::IndexSet;
 use iroh::{EndpointId, PublicKey};
 use n0_future::{
     time::{self, Instant, Sleep},
@@ -36,9 +37,9 @@ pub(super) const BROADCAST_WAIT_LIMIT: Duration = Duration::from_millis(100);
 /// The senders and subscribers of a topic.
 #[derive(Debug)]
 pub(super) struct TopicHandles {
-    /// The neighbors now. It changes before the event of the change goes to `events`, so a
+    /// The neighbors now, in the order in which the links started. It changes before the event of the change goes to `events`, so a
     /// subscriber that missed events finds here at least what it missed.
-    pub(super) neighbors: watch::Sender<BTreeSet<EndpointId>>,
+    pub(super) neighbors: watch::Sender<IndexSet<EndpointId>>,
     pub(super) events: broadcast::Sender<ProtoEvent>,
     /// Counts subscription command receivers, including those waiting to publish.
     ///
@@ -89,7 +90,7 @@ impl TopicHandles {
 pub(super) async fn topic_subscriber_loop(
     sender: mpsc::Sender<Event>,
     mut topic_events: broadcast::Receiver<ProtoEvent>,
-    neighbors: watch::Receiver<BTreeSet<EndpointId>>,
+    neighbors: watch::Receiver<IndexSet<EndpointId>>,
 ) {
     let mut known = BTreeSet::new();
     let mut out = catch_up(&mut known, &neighbors.borrow());
@@ -117,11 +118,15 @@ pub(super) async fn topic_subscriber_loop(
 }
 
 /// The events that turn the neighbors in `known` into the ones in `current`.
-fn catch_up(known: &mut BTreeSet<EndpointId>, current: &BTreeSet<EndpointId>) -> Vec<Event> {
-    let gone = known.difference(current).copied().map(Event::NeighborDown);
-    let new = current.difference(known).copied().map(Event::NeighborUp);
-    let events = gone.chain(new).collect();
-    known.clone_from(current);
+fn catch_up(known: &mut BTreeSet<EndpointId>, current: &IndexSet<EndpointId>) -> Vec<Event> {
+    let gone = known.iter().filter(|peer| !current.contains(*peer));
+    let new = current.iter().filter(|peer| !known.contains(*peer));
+    let events = gone
+        .copied()
+        .map(Event::NeighborDown)
+        .chain(new.copied().map(Event::NeighborUp))
+        .collect();
+    *known = current.iter().copied().collect();
     events
 }
 
