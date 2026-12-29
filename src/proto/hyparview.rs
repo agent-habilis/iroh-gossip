@@ -4095,6 +4095,22 @@ mod tests {
 
         assert!(!state.active_view.contains(&5), "{io:?}");
     }
+    /// The list of left peers holds as many peers as the passive view.
+    #[test]
+    fn a_left_peer_that_the_list_drops_keeps_no_request() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[5])), io);
+        state.handle(InEvent::Leave(vec![5]), io);
+        let more = u32::try_from(state.config.passive_view_capacity).unwrap();
+        state.handle(InEvent::Leave((100..100 + more).collect()), io);
+        assert!(!state.left.contains(&5), "the premise: dropped");
+
+        assert!(!state.wants_connection(&5));
+        io.clear();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[6])), io);
+        assert_eq!(asks(io), vec![(6, Priority::High)], "{io:?}");
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
