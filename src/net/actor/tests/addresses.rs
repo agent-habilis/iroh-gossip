@@ -4,7 +4,7 @@ use iroh::{address_lookup::AddressLookup, EndpointId, RelayUrl, TransportAddr};
 use n0_future::StreamExt;
 
 use super::*;
-use crate::net::address_lookup::{encode_peer_data, AddrInfo};
+use crate::net::address_lookup::{encode_peer_data, AddrInfo, RetentionOpts};
 
 fn peer(seed: u64) -> EndpointId {
     SecretKey::from_bytes(&StdRng::seed_from_u64(seed).random()).public()
@@ -51,6 +51,55 @@ async fn addresses(actor: &Actor, id: EndpointId) -> Vec<TransportAddr> {
         .expect("no item")
         .expect("lookup failed");
     item.into_endpoint_addr().addrs.into_iter().collect()
+}
+
+/// Whether a new endpoint that uses the address lookup of `actor` can dial `id`. A new one has
+/// no address of its own from an earlier dial.
+async fn a_dial_finds_an_address(actor: &Actor, id: EndpointId) -> Result<bool> {
+    let dialer = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(actor.state.address_lookup.clone())
+        .bind()
+        .await?;
+    let dial = dialer.connect_with_opts(id, b"addresses", Default::default());
+    let found = dial.await.is_ok();
+    dialer.close().await;
+    Ok(found)
+}
+
+/// A shuffle names a peer with the same data again and again, so its address stays past the
+/// retention of the address lookup. The address of a peer that nobody names goes.
+#[tokio::test]
+#[traced_test]
+async fn a_peer_that_is_named_again_keeps_its_address() -> Result {
+    const RETENTION: Duration = Duration::from_secs(1);
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let mut actor = t_actor().await?;
+    actor.state.address_lookup = GossipAddressLookup::with_opts(RetentionOpts {
+        retention: RETENTION,
+        evict_interval: Duration::from_millis(50),
+    });
+    actor.handle_in_event(
+        InEvent::Command(topic, ProtoCommand::Join(vec![])),
+        Instant::now(),
+    );
+    let (neighbor, named, unnamed) = (peer(1), peer(2), peer(3));
+    let shuffle =
+        |ids: &[EndpointId]| hyparview::Message::test_shuffle_reply_with_data(ids, data([1]));
+    receive(&mut actor, topic, neighbor, shuffle(&[named, unnamed]));
+    for _ in 0..10 {
+        tokio::time::sleep(RETENTION / 4).await;
+        receive(&mut actor, topic, neighbor, shuffle(&[named]));
+    }
+    assert!(
+        a_dial_finds_an_address(&actor, named).await?,
+        "the peer that is still named has no address"
+    );
+    assert!(
+        !a_dial_finds_an_address(&actor, unnamed).await?,
+        "the peer that nobody names kept its address"
+    );
+    Ok(())
 }
 
 #[tokio::test]

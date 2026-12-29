@@ -28,11 +28,11 @@ const MAX_IP_ADDRS: usize = 16;
 /// The most endpoints we keep addresses for. The views of 1 topic hold 35 peers by default.
 const MAX_ENDPOINTS: usize = 1024;
 
-struct RetentionOpts {
+pub(super) struct RetentionOpts {
     /// How long to keep received endpoint info records alive before pruning them
-    retention: Duration,
+    pub(super) retention: Duration,
     /// How often to check for expired entries
-    evict_interval: Duration,
+    pub(super) evict_interval: Duration,
 }
 
 impl Default for RetentionOpts {
@@ -78,7 +78,7 @@ impl GossipAddressLookup {
         Self::with_opts(Default::default())
     }
 
-    fn with_opts(opts: RetentionOpts) -> Self {
+    pub(super) fn with_opts(opts: RetentionOpts) -> Self {
         let endpoints: NodeMap = Default::default();
         let task = {
             let endpoints = Arc::downgrade(&endpoints);
