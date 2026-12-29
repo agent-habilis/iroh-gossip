@@ -53,52 +53,114 @@ async fn addresses(actor: &Actor, id: EndpointId) -> Vec<TransportAddr> {
     item.into_endpoint_addr().addrs.into_iter().collect()
 }
 
-/// Whether a new endpoint that uses the address lookup of `actor` can dial `id`. A new one has
-/// no address of its own from an earlier dial.
-async fn a_dial_finds_an_address(actor: &Actor, id: EndpointId) -> Result<bool> {
-    let dialer = Endpoint::builder(presets::Minimal)
+const RETENTION: Duration = Duration::from_millis(500);
+
+/// An actor on `topic` with room for 1 neighbor, `neighbor`, and an address lookup that drops
+/// an address after [`RETENTION`].
+async fn full_actor(topic: TopicId, neighbor: EndpointId) -> Result<Actor, BindError> {
+    let endpoint = Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
-        .address_lookup(actor.state.address_lookup.clone())
         .bind()
         .await?;
-    let dial = dialer.connect_with_opts(id, b"addresses", Default::default());
-    let found = dial.await.is_ok();
-    dialer.close().await;
-    Ok(found)
-}
-
-/// A shuffle names a peer with the same data again and again, so its address stays past the
-/// retention of the address lookup. The address of a peer that nobody names goes.
-#[tokio::test]
-#[traced_test]
-async fn a_peer_that_is_named_again_keeps_its_address() -> Result {
-    const RETENTION: Duration = Duration::from_secs(1);
-    let topic: TopicId = blake3::hash(b"addresses").into();
-    let mut actor = t_actor().await?;
-    actor.state.address_lookup = GossipAddressLookup::with_opts(RetentionOpts {
+    let mut config = ActorConfig::default();
+    config.proto.membership.active_view_capacity = 1;
+    let lookup = GossipAddressLookup::with_opts(RetentionOpts {
         retention: RETENTION,
         evict_interval: Duration::from_millis(50),
     });
+    let (mut actor, _to_actor) = Actor::new(endpoint, config, Default::default(), lookup);
     actor.handle_in_event(
         InEvent::Command(topic, ProtoCommand::Join(vec![])),
         Instant::now(),
     );
-    let (neighbor, named, unnamed) = (peer(1), peer(2), peer(3));
-    let shuffle =
-        |ids: &[EndpointId]| hyparview::Message::test_shuffle_reply_with_data(ids, data([1]));
-    receive(&mut actor, topic, neighbor, shuffle(&[named, unnamed]));
-    for _ in 0..10 {
-        tokio::time::sleep(RETENTION / 4).await;
-        receive(&mut actor, topic, neighbor, shuffle(&[named]));
-    }
-    assert!(
-        a_dial_finds_an_address(&actor, named).await?,
-        "the peer that is still named has no address"
-    );
-    assert!(
-        !a_dial_finds_an_address(&actor, unnamed).await?,
-        "the peer that nobody names kept its address"
-    );
+    let join = hyparview::Message::Join(Some(data([1])));
+    receive(&mut actor, topic, neighbor, join);
+    Ok(actor)
+}
+
+/// Puts `id` in the passive view of `actor`, and lets its address expire.
+async fn name_once_and_expire(
+    actor: &mut Actor,
+    topic: TopicId,
+    from: EndpointId,
+    id: EndpointId,
+    named: PeerData,
+) {
+    let reply = hyparview::Message::test_shuffle_reply_with_data(&[id], named);
+    receive(actor, topic, from, reply);
+    assert!(!actor.state.dialer.is_dialing(id), "dialed when named");
+    tokio::time::sleep(RETENTION * 3).await;
+    assert!(!has_address(actor, id), "the address did not expire");
+}
+
+fn has_address(actor: &Actor, id: EndpointId) -> bool {
+    actor.state.address_lookup.resolve(id).is_some()
+}
+
+fn disconnected(actor: &mut Actor, id: EndpointId) {
+    actor.handle_in_event(InEvent::PeerDisconnected(id), Instant::now());
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_dial_of_a_refill_has_the_address() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let (neighbor, passive) = (peer(1), peer(2));
+    let mut actor = full_actor(topic, neighbor).await?;
+    name_once_and_expire(&mut actor, topic, neighbor, passive, data([2])).await;
+    disconnected(&mut actor, neighbor);
+    assert!(actor.state.dialer.is_dialing(passive), "no refill");
+    assert_eq!(addresses(&actor, passive).await, [TransportAddr::Ip(ip(2))]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_dial_of_a_shuffle_reply_has_the_address() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let (neighbor, origin) = (peer(1), peer(2));
+    let mut actor = full_actor(topic, neighbor).await?;
+    name_once_and_expire(&mut actor, topic, neighbor, origin, data([2])).await;
+    let shuffle = hyparview::Message::test_shuffle_with_data(origin, data([2]));
+    receive(&mut actor, topic, neighbor, shuffle);
+    assert!(actor.state.dialer.is_dialing(origin), "no reply");
+    assert_eq!(addresses(&actor, origin).await, [TransportAddr::Ip(ip(2))]);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_dial_of_a_peer_that_no_view_holds_brings_no_address_back() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let (neighbor, gone) = (peer(1), peer(2));
+    let mut actor = full_actor(topic, neighbor).await?;
+    name_once_and_expire(&mut actor, topic, neighbor, gone, data([2])).await;
+    // Its connection closed, so the protocol forgets it.
+    disconnected(&mut actor, gone);
+    let join = ProtoCommand::Join(vec![gone]);
+    actor.handle_in_event(InEvent::Command(topic, join), Instant::now());
+    assert!(actor.state.dialer.is_dialing(gone), "no dial");
+    assert!(!has_address(&actor, gone));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_dial_does_not_bring_in_a_relay_url_that_the_filter_refuses() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let (neighbor, passive) = (peer(1), peer(2));
+    let mut actor = full_actor(topic, neighbor).await?;
+    let refused: RelayUrl = "https://refused.example".parse()?;
+    let taken = refused.clone();
+    actor.state.accept_relay = RelayFilter(Arc::new(move |url| *url != taken));
+    let named = encode_peer_data(&AddrInfo {
+        relay_url: Some(refused),
+        direct_addresses: [ip(2)].into(),
+    });
+    name_once_and_expire(&mut actor, topic, neighbor, passive, named).await;
+    disconnected(&mut actor, neighbor);
+    assert!(actor.state.dialer.is_dialing(passive), "no refill");
+    assert_eq!(addresses(&actor, passive).await, [TransportAddr::Ip(ip(2))]);
     Ok(())
 }
 

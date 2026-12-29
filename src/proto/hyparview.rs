@@ -1627,6 +1627,18 @@ impl<PI> Message<PI> {
         Self::ShuffleReply(ShuffleReply { nodes })
     }
 
+    /// A shuffle of `origin` that ends at the receiver and names `origin` with `data`.
+    pub(crate) fn test_shuffle_with_data(origin: PI, data: PeerData) -> Self
+    where
+        PI: Copy,
+    {
+        Self::Shuffle(Shuffle {
+            origin,
+            nodes: vec![(origin, Some(data)).into()],
+            ttl: Ttl(0),
+        })
+    }
+
     /// A walk of `id` that ends at the receiver.
     pub(crate) fn test_forward_join(id: PI, data: PeerData) -> Self {
         Self::ForwardJoin(ForwardJoin {
@@ -1779,43 +1791,6 @@ mod tests {
         state.handle(InEvent::RecvMessage(2, walk(1)), &mut io);
         state.handle(InEvent::RecvMessage(3, walk(2)), &mut io);
         assert_eq!(state.peer_data.get(&1), Some(&PeerData::new(vec![1])));
-    }
-
-    /// The address lookup of the application keeps an address for a time after it last heard of
-    /// it, so it must hear of data that is named again.
-    #[test]
-    fn data_that_is_heard_again_is_told_again() {
-        let mut state = new_state();
-        let data = |byte: u8| PeerData::new(vec![byte]);
-        let mut told = |from: u32, named: u8| {
-            let mut io = Io::new();
-            let walk = Message::test_forward_join(1, data(named));
-            state.handle(InEvent::RecvMessage(from, walk), &mut io);
-            io.iter()
-                .filter_map(|event| match event {
-                    TopicOut::PeerData(1, told) => Some(told.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(told(2, 1), [data(1)], "new data");
-        assert_eq!(
-            told(2, 1),
-            [data(1)],
-            "the same data from the same other peer"
-        );
-        assert_eq!(
-            told(3, 1),
-            [data(1)],
-            "the same data from a second other peer"
-        );
-        assert_eq!(told(1, 1), [data(1)], "the same data from the peer itself");
-        assert_eq!(
-            told(2, 9),
-            [],
-            "other data from another peer changes nothing"
-        );
-        assert_eq!(told(2, 1), [data(1)], "the stored data is still the first");
     }
 
     #[test]
