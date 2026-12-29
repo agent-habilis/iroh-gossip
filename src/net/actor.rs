@@ -58,6 +58,10 @@ pub(super) struct ActorConfig {
     ///
     /// [`Builder::accept_relay`]: super::Builder::accept_relay
     pub(super) accept_relay: RelayFilter,
+    /// See [`Builder::peer_data`].
+    ///
+    /// [`Builder::peer_data`]: super::Builder::peer_data
+    pub(super) peer_data: bool,
 }
 
 /// Decides which relay URLs of other peers the address lookup takes.
@@ -84,6 +88,7 @@ impl Default for ActorConfig {
             send_queue: Default::default(),
             max_peer_streams: None,
             accept_relay: Default::default(),
+            peer_data: true,
         }
     }
 }
@@ -165,6 +170,7 @@ impl Actor {
             send_queue,
             max_peer_streams,
             accept_relay,
+            peer_data,
         } = config;
         let peer_id = endpoint.id();
         let proto = proto::State::new(
@@ -173,6 +179,11 @@ impl Actor {
             proto_config,
             rand::rngs::StdRng::from_rng(&mut rand::rng()),
         );
+        let proto = if peer_data {
+            proto
+        } else {
+            proto.without_peer_data()
+        };
         let send_queue_size = queue::queue_size(send_queue.size, proto.max_message_size());
         let (to_actor_tx, to_actor_rx) = mpsc::channel(TO_ACTOR_CAP);
         let (in_event_tx, in_event_rx) = mpsc::channel(IN_EVENT_CAP);

@@ -46,6 +46,7 @@ mod direct;
 mod gossip;
 mod handover;
 mod lagged;
+mod peer_data;
 mod retire;
 mod scheduling;
 mod shutdown;

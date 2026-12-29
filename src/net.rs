@@ -212,6 +212,16 @@ impl Builder {
         self
     }
 
+    /// Sets whether the membership messages carry the data of the peers, which is their addresses.
+    ///
+    /// By default this is `true`. With `false`, the node tells no address, and it drops the
+    /// addresses in each message that it receives. The application must then give the addresses of
+    /// the peers to an address lookup of the endpoint.
+    pub fn peer_data(mut self, carry: bool) -> Self {
+        self.config.peer_data = carry;
+        self
+    }
+
     /// Spawns a gossip actor, and returns its handle.
     ///
     /// This has to run inside a tokio runtime. The actor stops when you drop the last clone of

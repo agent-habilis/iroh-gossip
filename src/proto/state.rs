@@ -56,6 +56,17 @@ impl<PI> Message<PI> {
     }
 }
 
+impl<PI> Message<PI> {
+    /// The message without the data of the peers that it names.
+    fn without_peer_data(self) -> Self {
+        let message = match self.message {
+            topic::Message::Swarm(message) => topic::Message::Swarm(message.without_peer_data()),
+            topic::Message::Gossip(message) => topic::Message::Gossip(message),
+        };
+        Self { message, ..self }
+    }
+}
+
 /// Whether this is a control or data message
 #[derive(Debug)]
 #[non_exhaustive]
@@ -197,6 +208,8 @@ pub struct State<PI, R> {
     /// The instance of each joined topic, so that the timers of a former one do nothing.
     instances: HashMap<TopicId, u64>,
     next_instance: u64,
+    /// See [`Self::without_peer_data`].
+    carries_peer_data: bool,
 }
 
 impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
@@ -223,7 +236,25 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
             states: Default::default(),
             instances: Default::default(),
             next_instance: 0,
+            carries_peer_data: true,
         }
+    }
+
+    /// Carry no [`PeerData`]: the node tells none of its own, and it drops the data in each
+    /// message that it receives, so it keeps none, passes none on and emits none.
+    ///
+    /// The layout of the messages stays the same.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a topic is joined already: that topic holds the data that it took before.
+    pub fn without_peer_data(mut self) -> Self {
+        assert!(
+            self.states.is_empty(),
+            "without_peer_data must be called before the first topic is joined"
+        );
+        self.carries_peer_data = false;
+        self
     }
 
     /// Get a reference to the node's [`PeerIdentity`]
@@ -332,6 +363,16 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
                 return;
             }
         }
+        let event = match event {
+            event if self.carries_peer_data => event,
+            InEvent::RecvMessage(from, message) => {
+                InEvent::RecvMessage(from, message.without_peer_data())
+            }
+            InEvent::UpdatePeerData(_) => return,
+            event @ (InEvent::Command(..)
+            | InEvent::TimerExpired(_)
+            | InEvent::PeerDisconnected(_)) => event,
+        };
         let event: InEventMapped<PI> = event.into();
 
         match event {
@@ -348,7 +389,7 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
                             matches!(&event, topic::InEvent::Command(Command::JoinLazyOnly(_)));
                         e.insert(topic::State::with_rng_and_lazy_only(
                             self.me,
-                            Some(self.me_data.clone()),
+                            self.carries_peer_data.then(|| self.me_data.clone()),
                             self.config.clone(),
                             R::from_rng(&mut self.rng),
                             lazy_only,
@@ -585,6 +626,24 @@ pub(crate) mod tests {
     ///
     /// The peer is not on the topic and never answers, so nothing else ever
     /// dropped it.
+    #[test]
+    #[should_panic(expected = "before the first topic is joined")]
+    fn a_state_with_a_topic_cannot_drop_its_peer_data() {
+        let mut state = new_state(0);
+        let topic: TopicId = [1u8; 32].into();
+        handle(
+            &mut state,
+            InEvent::Command(topic, Command::Join(Vec::new())),
+        );
+        let _ = state.without_peer_data();
+    }
+
+    #[test]
+    fn a_state_without_a_topic_can_drop_its_peer_data() {
+        let state = new_state(0).without_peer_data();
+        assert!(!state.carries_peer_data);
+    }
+
     #[test]
     fn quit_ends_the_want_for_an_unanswered_join() {
         let mut state = new_state(0);
