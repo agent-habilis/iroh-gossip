@@ -416,6 +416,10 @@ pub struct State<PI, RG = ThreadRng> {
     pub(crate) stats: Stats,
     /// The neighbor requests we sent out but did not yet receive a reply for, with their ids
     pending_neighbor_requests: HashMap<PI, u64>,
+    /// The peers that a random eviction removed while an entry of theirs was in
+    /// `pending_neighbor_requests`. The entry stays, so that their connection does, but a request
+    /// with high priority from such a peer is not read as the answer to it.
+    evicted: HashSet<PI>,
     /// The id of the next neighbor request
     next_neighbor_request: u64,
     /// Joins awaiting their one retry, limited to the retained bootstrap peers.
@@ -471,6 +475,7 @@ where
             rng,
             stats: Stats::default(),
             pending_neighbor_requests: Default::default(),
+            evicted: Default::default(),
             next_neighbor_request: 0,
             pending_joins: Default::default(),
             next_join: 0,
@@ -566,6 +571,12 @@ where
                 "{peer:?} marked alive but not passive"
             );
         }
+        for peer in self.evicted.iter() {
+            assert!(
+                self.pending_neighbor_requests.contains_key(peer),
+                "{peer:?} marked evicted with no request left"
+            );
+        }
         // A peer enters the active view only by a `Neighbor` or `Join`, which cancel the retry.
         for peer in self.pending_joins.keys() {
             assert!(
@@ -607,9 +618,15 @@ where
         self.pending_joins.contains_key(peer)
     }
 
+    /// Ends the entry of `peer` in `pending_neighbor_requests`, and returns whether it had one.
+    fn end_request(&mut self, peer: &PI) -> bool {
+        self.evicted.remove(peer);
+        self.pending_neighbor_requests.remove(peer).is_some()
+    }
+
     fn handle_join(&mut self, peer: PI, io: &mut impl IO<PI>) {
         if self.left.contains(&peer) {
-            self.pending_neighbor_requests.remove(&peer);
+            self.end_request(&peer);
         }
         self.end_leave(&peer);
         self.bootstrap_peers.retain(|known| *known != peer);
@@ -661,7 +678,7 @@ where
             // The peer left the topic, a rejoin through it would fail.
             self.recent_neighbors.retain(|known| *known != peer);
         }
-        let requested = self.pending_neighbor_requests.remove(&peer).is_some();
+        let requested = self.end_request(&peer);
         let is_active = self.active_view.contains(&peer);
         if requested && details.alive && !is_active {
             self.refused.insert(peer);
@@ -690,7 +707,7 @@ where
 
     /// A connection was closed by the peer.
     fn handle_connection_closed(&mut self, peer: PI, io: &mut impl IO<PI>) {
-        let requested = self.pending_neighbor_requests.remove(&peer).is_some();
+        let requested = self.end_request(&peer);
         if self.active_view.contains(&peer) {
             self.remove_active(&peer, RemovalReason::ConnectionClosed, io);
         } else {
@@ -744,6 +761,7 @@ where
             self.send_disconnect(peer, false, io);
         }
         self.pending_neighbor_requests.clear();
+        self.evicted.clear();
         self.passive_view = IndexSet::new();
         self.peer_data.clear();
         self.alive_disconnect_peers.clear();
@@ -777,7 +795,7 @@ where
         // peer's bootstrap peers forwarded its join to us, and we sent the peer a
         // request before its own Join reached us. Then the peer gets one Neighbor
         // more than needed and takes it as the reply to its own.
-        self.pending_neighbor_requests.remove(&peer);
+        self.end_request(&peer);
         let already_active = self.active_view.contains(&peer);
         // "A node that receives a join request will start by adding the new
         // node to its active view, even if it has to drop a random node from it. (6)"
@@ -905,7 +923,7 @@ where
         // A peer that we left gets in only when it has no neighbor, which its priority says. The
         // reply to a request of ours keeps the priority of the join, so it is not a request.
         if self.left.contains(&from) {
-            let reply = self.pending_neighbor_requests.remove(&from).is_some();
+            let reply = self.end_request(&from);
             if reply || matches!(details.priority, Priority::Low) {
                 self.send_disconnect(from, true, io);
                 return;
@@ -914,7 +932,10 @@ where
         }
         // A `Neighbor` is a reply if we have a request out to the peer, and a
         // request otherwise. See `send_neighbor` for the full picture.
-        let is_reply = self.pending_neighbor_requests.remove(&from).is_some();
+        // A peer that we evicted has maybe no neighbor left. Its request with high priority gets
+        // an answer, else the link is up on one side only.
+        let evicted = self.evicted.contains(&from) && matches!(details.priority, Priority::High);
+        let is_reply = self.end_request(&from) && !evicted;
         let do_reply = !is_reply;
         // "A node q that receives a high priority neighbor request will always accept the request, even
         // if it has to drop a random member from its active view (again, the member that is dropped will
@@ -1104,7 +1125,8 @@ where
             if self.refill == RefillLimit::Recovery && !requesting {
                 self.refill = RefillLimit::Automatic;
             }
-            if self.active_view.is_empty() {
+            // An uncounted peer is no neighbor, so a node with only such peers recovers too.
+            if self.counted_active_len() == 0 {
                 self.start_refill(RefillLimit::Recovery, &[], io);
             } else if self.is_short() {
                 // The backoff pauses during a recovery.
@@ -1279,8 +1301,13 @@ where
     /// only acts if the active view has room. A timer whose `id` is not the
     /// pending one belongs to an earlier `Neighbor`, and does nothing.
     fn handle_pending_neighbor_timer(&mut self, peer: PI, id: u64, io: &mut impl IO<PI>) {
+        // The answer of a peer that we left can come late, on a slow dial. The entry stays, so
+        // that it is read as an answer and not as a request that ends the leave.
+        if self.left.contains(&peer) {
+            return;
+        }
         if self.pending_neighbor_requests.get(&peer) == Some(&id) {
-            self.pending_neighbor_requests.remove(&peer);
+            self.end_request(&peer);
             self.passive_view.remove(&peer);
             self.forget_peer(&peer);
             self.refill_active_from_passive(&[], io);
@@ -1298,6 +1325,10 @@ where
 
             // Send a disconnect message. After the other reasons, the peer knows already.
             if matches!(reason, RemovalReason::Random) {
+                // The peer can have no neighbor now and ask at once.
+                if self.pending_neighbor_requests.contains_key(&peer) {
+                    self.evicted.insert(peer);
+                }
                 self.send_disconnect(peer, true, io);
             }
 
@@ -1426,6 +1457,7 @@ where
     /// reply is cleared by the timer alone.
     fn send_neighbor(&mut self, peer: PI, priority: Priority, io: &mut impl IO<PI>) {
         if let hash_map::Entry::Vacant(entry) = self.pending_neighbor_requests.entry(peer) {
+            self.evicted.remove(&peer);
             let id = self.next_neighbor_request;
             self.next_neighbor_request += 1;
             entry.insert(id);
