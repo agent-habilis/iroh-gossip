@@ -989,10 +989,15 @@ where
     fn on_shuffle(&mut self, from: PI, shuffle: Shuffle<PI>, io: &mut impl IO<PI>) {
         if shuffle.ttl.expired() || self.active_view.len() <= 1 {
             let len = shuffle.nodes.len();
+            let mut new_peers = false;
             for node in shuffle.nodes {
-                self.add_passive(node.id, node.data, io);
+                new_peers |= self.add_passive(node.id, node.data, io);
             }
             self.send_shuffle_reply(shuffle.origin, len, io);
+            // A node with no neighbor does not wait for the next maintenance pass.
+            if new_peers && self.counted_active_len() == 0 {
+                self.start_refill(RefillLimit::Recovery, &[], io);
+            }
         } else if let Some(node) = self
             .active_view
             .pick_random_without(&[&shuffle.origin, &from], &mut self.rng)
