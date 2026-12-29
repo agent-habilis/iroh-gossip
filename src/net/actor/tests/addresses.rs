@@ -121,7 +121,8 @@ async fn a_dial_of_a_shuffle_reply_has_the_address() -> Result {
     let (neighbor, origin) = (peer(1), peer(2));
     let mut actor = full_actor(topic, neighbor).await?;
     name_once_and_expire(&mut actor, topic, neighbor, origin, data([2])).await;
-    let shuffle = hyparview::Message::test_shuffle_with_data(origin, data([2]));
+    // Without data, so that the shuffle itself tells the lookup nothing of the origin.
+    let shuffle = hyparview::Message::test_shuffle_of(origin);
     receive(&mut actor, topic, neighbor, shuffle);
     assert!(actor.state.dialer.is_dialing(origin), "no reply");
     assert_eq!(addresses(&actor, origin).await, [TransportAddr::Ip(ip(2))]);

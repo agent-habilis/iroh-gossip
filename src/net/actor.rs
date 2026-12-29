@@ -659,6 +659,9 @@ impl Actor {
     /// Gives the address lookup the address of `peer` that a topic holds. The lookup drops an
     /// address after a time, while the protocol still holds it and dials the peer. It counts as
     /// data from another peer: it fills a gap, and never replaces what the peer sent itself.
+    /// When 2 topics hold different data for a peer, any 1 of them fills the gap.
+    ///
+    /// Each new place that starts a dial must go through [`Self::start_dial`].
     fn add_held_address(&mut self, peer: EndpointId) {
         for data in self.proto.data_of(&peer) {
             add_known_addrs(&self.state, peer, data, false);

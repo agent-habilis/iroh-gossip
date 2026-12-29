@@ -1636,14 +1636,14 @@ impl<PI> Message<PI> {
         Self::ShuffleReply(ShuffleReply { nodes })
     }
 
-    /// A shuffle of `origin` that ends at the receiver and names `origin` with `data`.
-    pub(crate) fn test_shuffle_with_data(origin: PI, data: PeerData) -> Self
+    /// A shuffle of `origin` that ends at the receiver and names `origin` without data.
+    pub(crate) fn test_shuffle_of(origin: PI) -> Self
     where
         PI: Copy,
     {
         Self::Shuffle(Shuffle {
             origin,
-            nodes: vec![(origin, Some(data)).into()],
+            nodes: vec![(origin, None).into()],
             ttl: Ttl(0),
         })
     }
