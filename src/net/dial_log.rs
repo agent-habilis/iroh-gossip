@@ -193,6 +193,9 @@ fn dial_was_closed_locally(err: &ConnectError) -> bool {
 /// Whether a part of our endpoint that the dial needs had stopped. The close of the endpoint
 /// stops these parts, so this is our own close only if [`close_has_started`]. On an open
 /// endpoint a part that stopped is a fault.
+///
+/// The limit of this rule: a part that dies by a real fault while a close runs is read as our own
+/// close and logged at `debug`. That is fine, because the endpoint goes away.
 fn dial_found_an_actor_stopped(err: &ConnectError) -> bool {
     use iroh::endpoint::{ConnectWithOptsError, ConnectingError};
     matches!(
