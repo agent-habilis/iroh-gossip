@@ -4114,6 +4114,52 @@ mod tests {
         state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[6])), io);
         assert_eq!(asks(io), vec![(6, Priority::High)], "{io:?}");
     }
+    /// A lone node asks 5 and leaves it, and the timer of the request fires. Returns the timers
+    /// that this schedules.
+    fn leave_with_a_request_that_ran_out(state: &mut State<u32, StdRng>) -> Vec<Timer<u32>> {
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[5])), io);
+        let timer = request_timer(io, 5);
+        state.handle(InEvent::Leave(vec![5]), io);
+        io.clear();
+        state.handle(InEvent::TimerExpired(timer), io);
+        io.iter()
+            .filter_map(|event| match event {
+                TopicOut::ScheduleTimer(_, topic::Timer::Swarm(timer)) => Some(timer.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The request of a left peer ends also when no answer and no `PeerDisconnected` comes, as
+    /// after a dial that the net layer dropped.
+    #[test]
+    fn the_request_of_a_left_peer_ends_in_the_end() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        for timer in leave_with_a_request_that_ran_out(&mut state) {
+            state.handle(InEvent::TimerExpired(timer), io);
+        }
+
+        assert!(!state.wants_connection(&5));
+        assert!(state.left.contains(&5), "the leave stays");
+    }
+
+    #[test]
+    fn a_high_priority_request_of_a_left_peer_gets_in_after_the_limit() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        for timer in leave_with_a_request_that_ran_out(&mut state) {
+            state.handle(InEvent::TimerExpired(timer), io);
+        }
+        io.clear();
+        state.handle(
+            InEvent::RecvMessage(5, neighbor_request(Priority::High)),
+            io,
+        );
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
