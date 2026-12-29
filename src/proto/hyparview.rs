@@ -736,7 +736,10 @@ where
             self.end_leave(&peer);
             self.left.push_back(peer);
             if self.left.len() > self.config.passive_view_capacity {
-                self.left.pop_front();
+                // No timer may be left for its request, so the entry ends here.
+                if let Some(dropped) = self.left.pop_front() {
+                    self.end_request(&dropped);
+                }
             }
             self.passive_view.remove(&peer);
             self.alive_disconnect_peers.remove(&peer);
