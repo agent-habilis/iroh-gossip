@@ -3882,27 +3882,128 @@ mod tests {
         assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
     }
 
-    /// Each ask with high priority makes a full peer drop a link. A lone node has no more of them
-    /// in flight than its view has places.
+    /// Each ask with high priority makes a full peer drop a link, and 1 link is enough: a node
+    /// with no neighbor asks 1 peer of a batch.
     #[test]
-    fn a_lone_node_has_no_more_high_asks_in_flight_than_its_view_holds() {
-        let mut batch = new_state();
-        let io = &mut Io::new();
-        batch.handle(
-            InEvent::RecvMessage(
-                1,
-                shuffle_reply_of(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
-            ),
-            io,
-        );
-        assert_eq!(asks(io).len(), 1, "1 reply with 10 peers: {io:?}");
-
+    fn a_lone_node_that_learns_a_batch_of_peers_asks_one_of_them() {
         let mut state = new_state();
         let io = &mut Io::new();
-        for peer in 10..20 {
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[10, 11, 12])), io);
+
+        assert_eq!(asks(io).len(), 1, "{io:?}");
+    }
+
+    #[test]
+    fn a_lone_node_with_an_ask_in_flight_asks_no_second_peer() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[10])), io);
+        io.clear();
+        for peer in 11..20 {
             state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[peer])), io);
         }
-        assert_eq!(asks(io).len(), 5, "10 replies with 1 peer each: {io:?}");
+
+        assert!(asks(io).is_empty(), "{io:?}");
+    }
+
+    /// The timer that `io` holds for the request to `peer`.
+    fn request_timer(io: &Io, peer: u32) -> Timer<u32> {
+        io.iter()
+            .find_map(|event| match event {
+                TopicOut::ScheduleTimer(
+                    _,
+                    topic::Timer::Swarm(timer @ Timer::PendingNeighborRequest(to, _)),
+                ) if *to == peer => Some(timer.clone()),
+                _ => None,
+            })
+            .expect("the request has a timer")
+    }
+
+    /// A lone node that asked 1 of the peers 10 and 11. Returns the peer that it asked, the other
+    /// one, and the timer of the ask.
+    fn lone_node_with_an_ask(state: &mut State<u32, StdRng>) -> (u32, u32, Timer<u32>) {
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[10, 11])), io);
+        let asked = asks(io).first().expect("an ask").0;
+        (asked, 21 - asked, request_timer(io, asked))
+    }
+
+    #[test]
+    fn a_refused_high_ask_is_followed_by_the_next_peer_at_its_timer() {
+        let mut state = new_state();
+        let (asked, other, timer) = lone_node_with_an_ask(&mut state);
+        let io = &mut Io::new();
+        let refusal = Message::Disconnect(Disconnect {
+            alive: true,
+            _respond: false,
+        });
+        state.handle(InEvent::RecvMessage(asked, refusal), io);
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(asks(io), vec![(other, Priority::High)], "{io:?}");
+    }
+
+    #[test]
+    fn an_unanswered_high_ask_is_followed_by_the_next_peer_at_its_timer() {
+        let mut state = new_state();
+        let (_, other, timer) = lone_node_with_an_ask(&mut state);
+        let io = &mut Io::new();
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(asks(io), vec![(other, Priority::High)], "{io:?}");
+    }
+
+    #[test]
+    fn a_high_ask_whose_connection_closes_is_followed_at_once() {
+        let mut state = new_state();
+        let (asked, other, _) = lone_node_with_an_ask(&mut state);
+        let io = &mut Io::new();
+        state.handle(InEvent::PeerDisconnected(asked), io);
+
+        assert_eq!(asks(io), vec![(other, Priority::High)], "{io:?}");
+    }
+
+    /// The application leaves the peer that the node asked: the node asks the next one, at the
+    /// latest at the timer of the ask.
+    #[test]
+    fn a_high_ask_of_a_left_peer_is_followed_at_its_timer() {
+        let mut state = new_state();
+        let (asked, other, timer) = lone_node_with_an_ask(&mut state);
+        let io = &mut Io::new();
+        state.handle(InEvent::Leave(vec![asked]), io);
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(asks(io), vec![(other, Priority::High)], "{io:?}");
+    }
+
+    /// The refill with no limit of a node with no neighbor ends when no peer is left to ask.
+    #[test]
+    fn the_recovery_of_a_lone_node_ends_when_no_peer_is_left() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.passive_view.insert(10);
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+        assert_eq!(state.refill, RefillLimit::Recovery, "the premise");
+        let timer = request_timer(io, 10);
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(state.refill, RefillLimit::Automatic);
+        assert!(state.pending_neighbor_requests.is_empty());
+    }
+
+    /// A request with low priority that still waits does not hold back the ask of a node that
+    /// lost its last neighbor.
+    #[test]
+    fn a_low_request_in_flight_does_not_hold_back_the_high_one() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.active_view.insert(1);
+        state.handle(InEvent::RequestNeighbor(10), io);
+        state.passive_view.insert(11);
+        io.clear();
+        state.handle(InEvent::PeerDisconnected(1), io);
+
+        assert_eq!(asks(io), vec![(11, Priority::High)], "{io:?}");
     }
 
     #[test]
