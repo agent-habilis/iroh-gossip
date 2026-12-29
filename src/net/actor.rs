@@ -149,6 +149,8 @@ struct ActorState {
     walk_dials: HashSet<EndpointId>,
     /// Dial machine to connect to peers.
     dialer: Dialer,
+    /// The dials that the current event asked for, started right after it.
+    wanted_dials: Vec<EndpointId>,
     /// The log level of each failed dial.
     dial_log: DialLog,
     /// Map of topics to their state.
@@ -163,6 +165,13 @@ struct ActorState {
     metrics: Arc<Metrics>,
     /// The peers that overflowed in the current call of [`Actor::run_proto`].
     overflowed_peers: Vec<EndpointId>,
+}
+
+impl ActorState {
+    /// Whether a dial of `peer` runs, or starts after the current event.
+    fn is_dialing(&self, peer: EndpointId) -> bool {
+        self.dialer.is_dialing(peer) || self.wanted_dials.contains(&peer)
+    }
 }
 
 impl Actor {
@@ -207,6 +216,7 @@ impl Actor {
             topic_event_capacity,
             walk_dials: Default::default(),
             dialer: Dialer::new(endpoint.clone(), alpn),
+            wanted_dials: Default::default(),
             dial_log: Default::default(),
             topics: Default::default(),
             quit_queue: Default::default(),
@@ -397,6 +407,7 @@ impl Actor {
                     }
                     Command::JoinPeers(peers) => {
                         for peer in &peers {
+                            self.add_held_address(*peer);
                             self.state.dialer.redial_if_old(*peer);
                         }
                         ProtoCommand::Join(peers)
@@ -569,7 +580,7 @@ impl Actor {
             }
             Finished::Redial => {
                 debug!("retired connection left messages, dial again");
-                self.state.dialer.queue_dial(peer_id);
+                self.start_dial(peer_id);
             }
         }
     }
@@ -638,6 +649,25 @@ impl Actor {
         self.process_quit_queue();
     }
 
+    /// Starts a dial of `peer`, if none runs. Each dial starts here or after
+    /// [`Self::add_held_address`].
+    fn start_dial(&mut self, peer: EndpointId) {
+        self.add_held_address(peer);
+        self.state.dialer.queue_dial(peer);
+    }
+
+    /// Gives the address lookup the address of `peer` that a topic holds. The lookup drops an
+    /// address after a time, while the protocol still holds it and dials the peer. It counts as
+    /// data from another peer: it fills a gap, and never replaces what the peer sent itself.
+    fn add_held_address(&mut self, peer: EndpointId) {
+        for data in self.proto.data_of(&peer) {
+            // Data that does not decode was told when it came in.
+            if let Err(err) = add_known_addrs(&self.state, peer, data, false) {
+                debug!("Failed to decode {data:?} of {peer}: {err}");
+            }
+        }
+    }
+
     fn process_quit_queue(&mut self) {
         while let Some(topic_id) = self.state.quit_queue.pop_front() {
             self.handle_with_follow_ups(
@@ -697,6 +727,9 @@ impl Actor {
         };
         self.proto.handle(event, now, &mut io);
         let (opened_queue, new_topic_streams) = (io.opened_queue, io.new_topic_streams);
+        for peer in std::mem::take(&mut self.state.wanted_dials) {
+            self.start_dial(peer);
+        }
         let proto = &self.proto;
         // Close the queue of each peer that no topic wants, and finish the stream of each
         // topic that no longer wants its peer. After a membership event, any topic can stop
@@ -766,13 +799,16 @@ impl IO<PublicKey> for ActorIO<'_> {
         }
         // A walk makes us send to a peer that another one names. A new dial for it takes a slot.
         let needs_dial = self.walk_from.is_some_and(|from| from != peer_id)
-            && !state.dialer.is_dialing(peer_id)
+            && !state.is_dialing(peer_id)
             && state
                 .peers
                 .get(&peer_id)
                 .is_none_or(|peer| peer.writer.is_none());
         if needs_dial {
-            state.walk_dials.retain(|id| state.dialer.is_dialing(*id));
+            let (dialer, wanted) = (&state.dialer, &state.wanted_dials);
+            state
+                .walk_dials
+                .retain(|id| dialer.is_dialing(*id) || wanted.contains(id));
             if state.walk_dials.len() >= MAX_WALK_DIALS {
                 state.overflowed_peers.push(peer_id);
                 // A neighbor request waits for an answer: tell the protocol that none comes.
@@ -822,14 +858,20 @@ impl IO<PublicKey> for ActorIO<'_> {
             }
         };
         // Also after a dropped message, which can reopen a full closed queue.
-        if peer.needs_dial() && !state.dialer.is_dialing(peer_id) {
+        // The protocol state is borrowed here, so the dial starts after the event.
+        // `peer` is borrowed from the state, so this reads the fields and not `is_dialing`.
+        let dials = state.dialer.is_dialing(peer_id) || state.wanted_dials.contains(&peer_id);
+        if peer.needs_dial() && !dials {
             debug!(peer = %peer_id.fmt_short(), "start to dial");
-            state.dialer.queue_dial(peer_id);
+            state.wanted_dials.push(peer_id);
         }
         // An open queue without a writer relies on the dial: it either
         // supplies the writer, or its failure disconnects the peer.
         debug_assert!(
-            peer.writer.is_some() || peer.queue.is_closed() || state.dialer.is_dialing(peer_id),
+            peer.writer.is_some()
+                || peer.queue.is_closed()
+                || dials
+                || state.wanted_dials.contains(&peer_id),
             "open queue without a writer or a dial"
         );
         dropped
@@ -871,25 +913,35 @@ impl IO<PublicKey> for ActorIO<'_> {
     }
 
     fn peer_data(&mut self, endpoint_id: PublicKey, data: PeerData) {
-        match decode_peer_data(&data) {
-            Err(err) => warn!("Failed to decode {data:?} from {endpoint_id}: {err}"),
-            Ok(addr_info) => {
-                debug!(peer = ?endpoint_id, "add known addrs: {addr_info:?}");
-                let mut endpoint_addr = EndpointAddr::new(endpoint_id);
-                for addr in addr_info.direct_addresses {
-                    endpoint_addr = endpoint_addr.with_ip_addr(addr);
-                }
-                let accept = &self.state.accept_relay.0;
-                if let Some(relay_url) = addr_info.relay_url.filter(|url| accept(url)) {
-                    endpoint_addr = endpoint_addr.with_relay_url(relay_url);
-                }
-
-                if self.sender == Some(endpoint_id) {
-                    self.state.address_lookup.add(endpoint_addr);
-                } else {
-                    self.state.address_lookup.add_from_other(endpoint_addr);
-                }
-            }
+        let from_itself = self.sender == Some(endpoint_id);
+        if let Err(err) = add_known_addrs(self.state, endpoint_id, &data, from_itself) {
+            warn!("Failed to decode {data:?} from {endpoint_id}: {err}");
         }
     }
+}
+
+/// Puts the addresses in `data` of `peer` into the address lookup, with the relay url only if the
+/// filter accepts it.
+fn add_known_addrs(
+    state: &ActorState,
+    peer: EndpointId,
+    data: &PeerData,
+    from_itself: bool,
+) -> Result<(), postcard::Error> {
+    let addr_info = decode_peer_data(data)?;
+    debug!(peer = ?peer, "add known addrs: {addr_info:?}");
+    let mut endpoint_addr = EndpointAddr::new(peer);
+    for addr in addr_info.direct_addresses {
+        endpoint_addr = endpoint_addr.with_ip_addr(addr);
+    }
+    let accept = &state.accept_relay.0;
+    if let Some(relay_url) = addr_info.relay_url.filter(|url| accept(url)) {
+        endpoint_addr = endpoint_addr.with_relay_url(relay_url);
+    }
+    if from_itself {
+        state.address_lookup.add(endpoint_addr);
+    } else {
+        state.address_lookup.add_from_other(endpoint_addr);
+    }
+    Ok(())
 }

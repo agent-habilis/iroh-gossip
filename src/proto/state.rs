@@ -306,6 +306,14 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
             .is_some_and(|state| state.wants_connection(peer))
     }
 
+    /// Returns the data that the topics hold for `peer`.
+    #[cfg(feature = "net")]
+    pub(crate) fn data_of<'a>(&'a self, peer: &'a PI) -> impl Iterator<Item = &'a PeerData> + 'a {
+        self.states
+            .values()
+            .filter_map(move |state| state.swarm.data_of(peer))
+    }
+
     /// Returns the topics that want a connection to `peer`.
     #[cfg(feature = "net")]
     pub(crate) fn topics_wanting<'a>(&'a self, peer: &'a PI) -> impl Iterator<Item = TopicId> + 'a {

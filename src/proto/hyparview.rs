@@ -1007,6 +1007,12 @@ where
         }
     }
 
+    /// The data that we hold for `peer`.
+    #[cfg(feature = "net")]
+    pub(crate) fn data_of(&self, peer: &PI) -> Option<&PeerData> {
+        self.peer_data.get(peer)
+    }
+
     /// Get the peer [`PeerInfo`] for a peer.
     fn peer_info(&self, id: &PI) -> PeerInfo<PI> {
         let data = self.peer_data.get(id).cloned();
