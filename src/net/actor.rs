@@ -661,10 +661,7 @@ impl Actor {
     /// data from another peer: it fills a gap, and never replaces what the peer sent itself.
     fn add_held_address(&mut self, peer: EndpointId) {
         for data in self.proto.data_of(&peer) {
-            // Data that does not decode was told when it came in.
-            if let Err(err) = add_known_addrs(&self.state, peer, data, false) {
-                debug!("Failed to decode {data:?} of {peer}: {err}");
-            }
+            add_known_addrs(&self.state, peer, data, false);
         }
     }
 
@@ -914,21 +911,22 @@ impl IO<PublicKey> for ActorIO<'_> {
 
     fn peer_data(&mut self, endpoint_id: PublicKey, data: PeerData) {
         let from_itself = self.sender == Some(endpoint_id);
-        if let Err(err) = add_known_addrs(self.state, endpoint_id, &data, from_itself) {
-            warn!("Failed to decode {data:?} from {endpoint_id}: {err}");
-        }
+        add_known_addrs(self.state, endpoint_id, &data, from_itself);
     }
 }
 
 /// Puts the addresses in `data` of `peer` into the address lookup, with the relay url only if the
 /// filter accepts it.
-fn add_known_addrs(
-    state: &ActorState,
-    peer: EndpointId,
-    data: &PeerData,
-    from_itself: bool,
-) -> Result<(), postcard::Error> {
-    let addr_info = decode_peer_data(data)?;
+fn add_known_addrs(state: &ActorState, peer: EndpointId, data: &PeerData, from_itself: bool) {
+    let addr_info = match decode_peer_data(data) {
+        Ok(addr_info) => addr_info,
+        Err(err) => {
+            // `debug`: a remote peer decides how often this comes.
+            let len = data.as_bytes().len();
+            debug!(peer = %peer.fmt_short(), len, "Failed to decode peer data: {err}");
+            return;
+        }
+    };
     debug!(peer = ?peer, "add known addrs: {addr_info:?}");
     let mut endpoint_addr = EndpointAddr::new(peer);
     for addr in addr_info.direct_addresses {
@@ -943,5 +941,4 @@ fn add_known_addrs(
     } else {
         state.address_lookup.add_from_other(endpoint_addr);
     }
-    Ok(())
 }
