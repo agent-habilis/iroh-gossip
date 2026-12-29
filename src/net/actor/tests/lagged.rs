@@ -140,3 +140,39 @@ async fn a_subscriber_that_missed_messages_hears_of_each_link_one_time() -> Resu
 async fn a_subscriber_that_missed_events_at_its_start_knows_the_neighbors() -> Result {
     the_links_add_up_after(Overflow::BeforeTheFirstRead, disconnect).await
 }
+
+/// A new subscriber hears of the neighbors in the order in which the links started.
+#[tokio::test]
+#[traced_test]
+async fn a_new_subscriber_hears_of_the_neighbors_in_the_order_of_their_links() -> Result {
+    let mut actor = t_actor().await?;
+    let topic: TopicId = [1; 32].into();
+    let mut peers = [(); 3].map(|()| SecretKey::generate().public());
+    // The reverse of the order of the ids.
+    peers.sort_by(|a, b| b.cmp(a));
+    let now = Instant::now();
+
+    let handles = TopicHandles::default();
+    let _events = handles.events.subscribe();
+    actor.state.topics.insert(topic, handles);
+    actor.handle_in_event(InEvent::Command(topic, ProtoCommand::Join(vec![])), now);
+    for peer in peers {
+        actor.handle_in_event(InEvent::RecvMessage(peer, join_message(topic, 0)), now);
+    }
+    let (_commands_tx, commands_rx) = tokio::sync::mpsc::channel(1);
+    let (events_tx, events_rx) = tokio::sync::mpsc::channel(1);
+    let (registered, _registered_rx) = tokio::sync::oneshot::channel();
+    let subscribe = Join {
+        topic_id: topic,
+        bootstrap: Default::default(),
+        lazy_only: false,
+        events_tx,
+        commands_rx,
+        registered,
+    };
+    actor.on_join(subscribe, now);
+
+    let read = link_events(&mut GossipReceiver::new(events_rx)).await?;
+    assert_eq!(read, peers.map(Event::NeighborUp));
+    Ok(())
+}
