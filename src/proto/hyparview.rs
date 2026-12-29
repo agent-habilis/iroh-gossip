@@ -4178,6 +4178,24 @@ mod tests {
 
         assert!(state.active_view.contains(&5), "{io:?}");
     }
+    /// A peer that was evicted can ask with low priority, and the node can have room again.
+    #[test]
+    fn an_evicted_peer_with_a_free_slot_gets_an_answer_to_a_low_request() {
+        let mut state = node(0, 1, &[]);
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(5, neighbor_request(Priority::Low)), io);
+        state.handle(
+            InEvent::RecvMessage(6, neighbor_request(Priority::High)),
+            io,
+        );
+        assert!(!state.active_view.contains(&5), "the premise: evicted");
+        state.handle(InEvent::PeerDisconnected(6), io);
+        io.clear();
+        state.handle(InEvent::RecvMessage(5, neighbor_request(Priority::Low)), io);
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+        assert_eq!(asks(io), vec![(5, Priority::Low)], "{io:?}");
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
