@@ -426,8 +426,8 @@ pub struct State<PI, RG = ThreadRng> {
     /// The neighbor requests we sent out but did not yet receive a reply for, with their ids
     pending_neighbor_requests: HashMap<PI, u64>,
     /// The peers that a random eviction removed while an entry of theirs was in
-    /// `pending_neighbor_requests`. The entry stays, so that their connection does, but a request
-    /// with high priority from such a peer is not read as the answer to it.
+    /// `pending_neighbor_requests`. The entry stays, so that their connection does, but a `Neighbor`
+    /// from such a peer is not read as the answer to it.
     evicted: HashSet<PI>,
     /// The last request of a refill with high priority: its peer and its id.
     high_ask: Option<(PI, u64)>,
@@ -952,9 +952,9 @@ where
         }
         // A `Neighbor` is a reply if we have a request out to the peer, and a
         // request otherwise. See `send_neighbor` for the full picture.
-        // A peer that we evicted has maybe no neighbor left. Its request with high priority gets
-        // an answer, else the link is up on one side only.
-        let evicted = self.evicted.contains(&from) && matches!(details.priority, Priority::High);
+        // A peer that we evicted has maybe no neighbor left, or room for us again. It gets an
+        // answer, else the link is up on one side only.
+        let evicted = self.evicted.contains(&from);
         let is_reply = self.end_request(&from) && !evicted;
         let do_reply = !is_reply;
         // "A node q that receives a high priority neighbor request will always accept the request, even
