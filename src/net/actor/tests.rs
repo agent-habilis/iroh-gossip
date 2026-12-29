@@ -45,6 +45,7 @@ mod dials;
 mod direct;
 mod gossip;
 mod handover;
+mod lagged;
 mod retire;
 mod scheduling;
 mod shutdown;

@@ -282,7 +282,7 @@ impl GossipReceiver {
     ///
     /// This list follows the [`Event::NeighborUp`] and [`Event::NeighborDown`] events that this
     /// receiver read. It is out of date until you poll the stream, and after an
-    /// [`Event::Lagged`].
+    /// [`Event::Lagged`] until you read the neighbor events that follow it.
     pub fn neighbors(&self) -> impl Iterator<Item = EndpointId> + '_ {
         self.neighbors.iter().copied()
     }
@@ -342,7 +342,10 @@ pub enum Event {
     /// We missed some events because our [`GossipReceiver`] was not progressing fast enough.
     ///
     /// The missed events can include [`Event::Received`], [`Event::NeighborUp`], and
-    /// [`Event::NeighborDown`]. The subscription stays open. See
+    /// [`Event::NeighborDown`]. The [`Event::NeighborUp`] and [`Event::NeighborDown`] events that
+    /// follow bring the subscriber to the current neighbors. What came and went among the missed
+    /// events is not told: a missed message, a link that started and ended, and a link that ended
+    /// and started again. The subscription stays open. See
     /// [`JoinOptions::subscription_capacity`] to set the capacity of the channel.
     Lagged,
 }
@@ -445,8 +448,8 @@ pub struct JoinOptions {
     /// the oldest events and the reader receives a [`Event::Lagged`]. The
     /// subscription stays open. 0 counts as 1.
     ///
-    /// After a `Lagged`, the neighbors that [`GossipReceiver::neighbors`] reports can be wrong.
-    /// If you need the exact state, subscribe again.
+    /// After a `Lagged`, [`GossipReceiver::neighbors`] is out of date until you read the neighbor
+    /// events that follow it.
     pub subscription_capacity: usize,
     /// Whether the node asks for no message body on this topic. The default is false.
     ///

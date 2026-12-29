@@ -574,13 +574,12 @@ impl Actor {
             registered,
         } = join;
         let TopicHandles {
+            neighbors,
             events,
             command_receivers,
         } = self.state.topics.entry(topic_id).or_default();
-        // The new subscriber first gets the current neighbors. The snapshot and the
-        // subscription to live events happen in one step, so no event falls between them.
-        let neighbors = self.proto.neighbors(&topic_id).copied().collect();
-        let subscriber = topic_subscriber_loop(events_tx, neighbors, events.subscribe());
+        let subscriber =
+            topic_subscriber_loop(events_tx, events.subscribe(), neighbors.subscribe());
         let forwarder = async move {
             subscriber.await;
             topic_id
@@ -818,6 +817,15 @@ impl IO<PublicKey> for ActorIO<'_> {
             warn!(?topic_id, "gossip state emitted event for unknown topic");
             return;
         };
+        match &event {
+            ProtoEvent::NeighborUp(peer) => {
+                handles.neighbors.send_modify(|set| _ = set.insert(*peer))
+            }
+            ProtoEvent::NeighborDown(peer) => {
+                handles.neighbors.send_modify(|set| _ = set.remove(peer))
+            }
+            _ => {}
+        }
         handles.events.send(event).ok();
         if handles.is_empty() {
             self.state.quit_queue.push_back(topic_id);

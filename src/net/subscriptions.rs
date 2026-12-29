@@ -1,7 +1,7 @@
 //! The state of subscribed topics, and the loops that feed commands into the protocol.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll},
@@ -14,7 +14,7 @@ use n0_future::{
     FuturesUnordered, StreamExt as _,
 };
 use rand::rngs::StdRng;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::{peers::PeerState, ProtoEvent};
 use crate::{
@@ -36,6 +36,9 @@ pub(super) const BROADCAST_WAIT_LIMIT: Duration = Duration::from_millis(100);
 /// The senders and subscribers of a topic.
 #[derive(Debug)]
 pub(super) struct TopicHandles {
+    /// The neighbors now. It changes before the event of the change goes to `events`, so a
+    /// subscriber that missed events finds here at least what it missed.
+    pub(super) neighbors: watch::Sender<BTreeSet<EndpointId>>,
     pub(super) events: broadcast::Sender<ProtoEvent>,
     /// Counts subscription command receivers, including those waiting to publish.
     ///
@@ -47,6 +50,7 @@ impl Default for TopicHandles {
     fn default() -> Self {
         let (events, _) = broadcast::channel(TOPIC_EVENT_CAP);
         Self {
+            neighbors: Default::default(),
             command_receivers: 0,
             events,
         }
@@ -75,42 +79,50 @@ impl TopicHandles {
     }
 }
 
-/// Forwards the events of a topic to a subscriber.
+/// Sends the events of a topic to one subscriber, until the topic or the subscriber ends.
 ///
-/// First sends a [`Event::NeighborUp`] for each of the `neighbors`, then the live events.
-/// The live events wait in `topic_events` meanwhile. If the subscriber falls behind there, it
-/// gets [`Event::Lagged`].
+/// `known` is what the events that the subscriber got add up to. The events of a topic are the
+/// changes of `neighbors`, but a subscriber does not see each of them: not those from before it
+/// subscribed, and not those that it missed because it read too slowly ([`Event::Lagged`]). In both
+/// cases it gets the difference to the neighbors of the topic. An event of the queue that the
+/// difference had already is not sent again.
 pub(super) async fn topic_subscriber_loop(
     sender: mpsc::Sender<Event>,
-    neighbors: Vec<EndpointId>,
     mut topic_events: broadcast::Receiver<ProtoEvent>,
+    neighbors: watch::Receiver<BTreeSet<EndpointId>>,
 ) {
-    for neighbor in neighbors {
-        tokio::select! {
-            sent = sender.send(Event::NeighborUp(neighbor)) => {
-                if sent.is_err() {
-                    return;
-                }
-            }
-            _ = sender.closed() => return,
-        }
-    }
+    let mut known = BTreeSet::new();
+    let mut out = catch_up(&mut known, &neighbors.borrow());
     loop {
+        for event in out.drain(..) {
+            if sender.send(event).await.is_err() {
+                return;
+            }
+        }
         tokio::select! {
            biased;
-           msg = topic_events.recv() => {
-               let event = match msg {
-                   Err(broadcast::error::RecvError::Closed) => break,
-                   Err(broadcast::error::RecvError::Lagged(_)) => Event::Lagged,
-                   Ok(event) => event.into(),
-               };
-               if sender.send(event).await.is_err() {
-                   break;
+           msg = topic_events.recv() => match msg {
+               Err(broadcast::error::RecvError::Closed) => break,
+               Err(broadcast::error::RecvError::Lagged(_)) => {
+                   out.push(Event::Lagged);
+                   out.extend(catch_up(&mut known, &neighbors.borrow()));
                }
-           }
+               Ok(ProtoEvent::NeighborUp(peer)) if !known.insert(peer) => {}
+               Ok(ProtoEvent::NeighborDown(peer)) if !known.remove(&peer) => {}
+               Ok(event) => out.push(event.into()),
+           },
            _ = sender.closed() => break,
         }
     }
+}
+
+/// The events that turn the neighbors in `known` into the ones in `current`.
+fn catch_up(known: &mut BTreeSet<EndpointId>, current: &BTreeSet<EndpointId>) -> Vec<Event> {
+    let gone = known.difference(current).copied().map(Event::NeighborDown);
+    let new = current.difference(known).copied().map(Event::NeighborUp);
+    let events = gone.chain(new).collect();
+    known.clone_from(current);
+    events
 }
 
 /// Receives subscription commands, delaying broadcasts while their targets are busy.
