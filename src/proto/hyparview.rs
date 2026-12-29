@@ -52,6 +52,10 @@ const MAX_PEER_DATA: usize = 1024;
 /// transport config, 30 s by default in noq, which iroh keeps.
 const LATE_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a request with high priority holds back the next one. A dial to a peer that is gone
+/// can hang for the whole timeout of the request, and longer than that the node does not wait.
+const HIGH_ASK_WAIT: Duration = Duration::from_secs(1);
+
 /// Delay before the one retry of a Join requested by the caller.
 ///
 /// Allow time for a first dial and the reply, including over a relay.
@@ -127,6 +131,8 @@ pub enum Timer<PI> {
     PendingNeighborRequest(PI, u64),
     /// The end of the request of a left peer, see `LATE_ANSWER_TIMEOUT`.
     LeftNeighborRequest(PI, u64),
+    /// The request with high priority to the peer no longer holds back the next one.
+    HighAskWaited(PI, u64),
     /// The one retry of an unanswered Join, with its request id.
     RetryJoin(PI, u64),
 }
@@ -429,7 +435,7 @@ pub struct State<PI, RG = ThreadRng> {
     /// `pending_neighbor_requests`. The entry stays, so that their connection does, but a `Neighbor`
     /// from such a peer is not read as the answer to it.
     evicted: HashSet<PI>,
-    /// The last request of a refill with high priority: its peer and its id.
+    /// The request of a refill with high priority that holds back the next one: its peer and id.
     high_ask: Option<(PI, u64)>,
     /// The id of the next neighbor request
     next_neighbor_request: u64,
@@ -519,6 +525,7 @@ where
                         self.end_request(&peer);
                     }
                 }
+                Timer::HighAskWaited(peer, id) => self.handle_high_ask_timer(peer, id, io),
                 Timer::RetryJoin(peer, id) => {
                     if self.pending_joins.get(&peer) == Some(&id) {
                         self.pending_joins.remove(&peer);
@@ -1290,7 +1297,7 @@ where
             false => Priority::Low,
         };
         // Each ask with high priority makes a full peer drop a link, and 1 link is enough. The
-        // timer of the ask that is in flight asks the next peer.
+        // next one waits until this one ends, or for `HIGH_ASK_WAIT`.
         if priority == Priority::High && self.high_ask_in_flight() {
             return;
         }
@@ -1318,7 +1325,9 @@ where
             return;
         };
         if priority == Priority::High {
-            self.high_ask = Some((node, self.next_neighbor_request));
+            let id = self.next_neighbor_request;
+            self.high_ask = Some((node, id));
+            io.schedule(HIGH_ASK_WAIT, Timer::HighAskWaited(node, id));
         }
         self.send_neighbor(node, priority, io);
         if let RefillLimit::Requests(left) = &mut self.refill {
@@ -1349,14 +1358,23 @@ where
             self.passive_view.remove(&peer);
             self.forget_peer(&peer);
             self.refill_active_from_passive(&[], io);
-        } else if self.high_ask == Some((peer, id)) && self.counted_active_len() == 0 {
-            // The ask ended with no link and nothing asked since, as after a refusal.
+        }
+    }
+
+    /// Ends the wait for the request `id` with high priority. The request itself stays until its
+    /// own timer, so a late answer still counts.
+    fn handle_high_ask_timer(&mut self, peer: PI, id: u64, io: &mut impl IO<PI>) {
+        if self.high_ask != Some((peer, id)) {
+            return;
+        }
+        self.high_ask = None;
+        if self.counted_active_len() == 0 {
             self.refill_active_from_passive(&[&peer], io);
         }
     }
 
-    /// Whether a refill ask with high priority still waits for its answer. The ask of a peer
-    /// that we left does not count.
+    /// Whether a refill ask with high priority still holds back the next one. The ask of a peer
+    /// that we left does not.
     fn high_ask_in_flight(&self) -> bool {
         self.high_ask.is_some_and(|(peer, id)| {
             self.pending_neighbor_requests.get(&peer) == Some(&id) && !self.left.contains(&peer)
@@ -4004,7 +4022,8 @@ mod tests {
     #[test]
     fn a_refused_high_ask_is_followed_by_the_next_peer_at_its_timer() {
         let mut state = new_state();
-        let (asked, other, timer) = lone_node_with_an_ask(&mut state);
+        let (asked, other, _) = lone_node_with_an_ask(&mut state);
+        let timer = Timer::HighAskWaited(asked, 0);
         let io = &mut Io::new();
         let refusal = Message::Disconnect(Disconnect {
             alive: true,
