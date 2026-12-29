@@ -3737,9 +3737,7 @@ mod tests {
     /// A join may not cost more than it did. The bounds are what the commit before the rule of the
     /// contact node gave on the same seeds: the messages of the worst join, the `Disconnect`
     /// messages of all joins, and the joins that do not end. That commit loses 208 of 10 000 joins
-    /// in the clique of 3 members and 204 in the built mesh of 3. One bound is above its old
-    /// value: the worst join of the clique of 5 members was 77 messages and is 89, while the mean
-    /// fell from 50 to 35.
+    /// in the clique of 3 members and 204 in the built mesh of 3.
     #[test]
     fn a_joiner_that_asks_a_contact_node_gets_a_member_neighbor() {
         // (members, the most messages of one join, the `Disconnect` messages of all the joins,
@@ -3747,7 +3745,7 @@ mod tests {
         const CLIQUE: [(u32, usize, u64, u64); 4] = [
             (2, 22, 0, 0),
             (3, 31, 0, 0),
-            (5, 89, 45_061, 60),
+            (5, 77, 45_061, 60),
             (8, 140, 75_517, 139),
         ];
         const BUILT: [(u32, usize, u64, u64); 4] = [
