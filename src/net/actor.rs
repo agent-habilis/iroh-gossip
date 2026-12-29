@@ -29,6 +29,7 @@ use super::{
     queue::{self, Pushed},
     subscriptions::{
         all_eager_peers_busy, topic_subscriber_loop, SubscriptionCommands, TopicHandles,
+        TOPIC_EVENT_CAP,
     },
     InEvent, Join, ProtoCommand, ProtoEvent, ProtoMessage, QueueOptions, Timer, ToActor, ALPN,
 };
@@ -62,6 +63,10 @@ pub(super) struct ActorConfig {
     ///
     /// [`Builder::peer_data`]: super::Builder::peer_data
     pub(super) peer_data: bool,
+    /// See [`Builder::topic_event_capacity`].
+    ///
+    /// [`Builder::topic_event_capacity`]: super::Builder::topic_event_capacity
+    pub(super) topic_event_capacity: usize,
 }
 
 /// Decides which relay URLs of other peers the address lookup takes.
@@ -89,6 +94,7 @@ impl Default for ActorConfig {
             max_peer_streams: None,
             accept_relay: Default::default(),
             peer_data: true,
+            topic_event_capacity: TOPIC_EVENT_CAP,
         }
     }
 }
@@ -136,6 +142,8 @@ struct ActorState {
     send_queue_size: usize,
     /// See [`ActorConfig::max_peer_streams`].
     max_peer_streams: Option<u32>,
+    /// The capacity of the event queue of each topic.
+    topic_event_capacity: usize,
     accept_relay: RelayFilter,
     /// The peers that the walks of others made us dial, see [`MAX_WALK_DIALS`].
     walk_dials: HashSet<EndpointId>,
@@ -171,6 +179,7 @@ impl Actor {
             max_peer_streams,
             accept_relay,
             peer_data,
+            topic_event_capacity,
         } = config;
         let peer_id = endpoint.id();
         let proto = proto::State::new(
@@ -195,6 +204,7 @@ impl Actor {
             send_queue_size,
             max_peer_streams,
             accept_relay,
+            topic_event_capacity,
             walk_dials: Default::default(),
             dialer: Dialer::new(endpoint.clone(), alpn),
             dial_log: Default::default(),
@@ -588,7 +598,10 @@ impl Actor {
             neighbors,
             events,
             command_receivers,
-        } = self.state.topics.entry(topic_id).or_default();
+        } =
+            self.state.topics.entry(topic_id).or_insert_with(|| {
+                TopicHandles::with_event_capacity(self.state.topic_event_capacity)
+            });
         let subscriber =
             topic_subscriber_loop(events_tx, events.subscribe(), neighbors.subscribe());
         let forwarder = async move {

@@ -212,6 +212,20 @@ impl Builder {
         self
     }
 
+    /// Sets how many events of a topic the actor keeps for a subscriber that reads them late.
+    ///
+    /// The events of a topic go to every subscriber through one queue. A subscriber that is
+    /// further behind than this gets [`Event::Lagged`] and misses the oldest events. The queue has
+    /// no backpressure, so a burst of frames, for example the answers to a request for history,
+    /// can fill it while a subscriber task waits to be scheduled. A value of `0` counts as `1`.
+    /// By default this is `256`.
+    ///
+    /// [`Event::Lagged`]: crate::Event::Lagged
+    pub fn topic_event_capacity(mut self, capacity: usize) -> Self {
+        self.config.topic_event_capacity = capacity;
+        self
+    }
+
     /// Sets whether the membership messages carry the data of the peers, which is their addresses.
     ///
     /// By default this is `true`. With `false`, the node tells no address, and it drops the

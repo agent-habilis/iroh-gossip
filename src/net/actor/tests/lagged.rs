@@ -176,3 +176,80 @@ async fn a_new_subscriber_hears_of_the_neighbors_in_the_order_of_their_links() -
     assert_eq!(read, peers.map(Event::NeighborUp));
     Ok(())
 }
+
+/// What a subscriber of a node built by `builder` reads, when `sent` messages come to the topic
+/// while the subscriber is not scheduled: the number of messages, and whether it lagged.
+async fn read_after_a_burst(builder: crate::net::Builder, sent: usize) -> Result<(usize, bool)> {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await?;
+    let (mut actor, _to_actor) = Actor::new(
+        endpoint,
+        builder.config,
+        Default::default(),
+        Default::default(),
+    );
+    let topic: TopicId = [1; 32].into();
+    let (_commands_tx, commands_rx) = tokio::sync::mpsc::channel(1);
+    let (events_tx, events_rx) = tokio::sync::mpsc::channel(1);
+    let (registered, _registered_rx) = tokio::sync::oneshot::channel();
+    let subscribe = Join {
+        topic_id: topic,
+        bootstrap: Default::default(),
+        lazy_only: false,
+        events_tx,
+        commands_rx,
+        registered,
+    };
+    actor.on_join(subscribe, Instant::now());
+
+    for _ in 0..sent {
+        let message = ProtoEvent::Received(plumtree::GossipEvent {
+            content: Bytes::from_static(b"message"),
+            delivered_from: SecretKey::from_bytes(&[1; 32]).public(),
+            scope: proto::DeliveryScope::Neighbors,
+        });
+        let delivered = actor.state.topics[&topic].events.send(message);
+        delivered.std_context("a subscriber is there")?;
+    }
+
+    let mut events = GossipReceiver::new(events_rx);
+    let (mut messages, mut lagged) = (0, false);
+    while let Ok(event) = timeout(Duration::from_millis(200), events.try_next()).await {
+        match event?.expect("the subscription is open") {
+            Event::Received(_) => messages += 1,
+            Event::Lagged => lagged = true,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    Ok((messages, lagged))
+}
+
+/// The queue of a topic holds 256 events unless the builder says otherwise.
+#[tokio::test]
+#[traced_test]
+async fn a_burst_over_the_default_topic_event_capacity_makes_a_subscriber_lag() -> Result {
+    let read = read_after_a_burst(Gossip::builder(), 700).await?;
+    assert_eq!(read, (256, true));
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_set_topic_event_capacity_holds_a_burst_over_the_default() -> Result {
+    let builder = Gossip::builder().topic_event_capacity(1024);
+    let read = read_after_a_burst(builder, 700).await?;
+    assert_eq!(read, (700, false));
+    Ok(())
+}
+
+/// The queue cannot hold zero events.
+#[tokio::test]
+#[traced_test]
+async fn a_topic_event_capacity_of_zero_counts_as_one() -> Result {
+    let builder = Gossip::builder().topic_event_capacity(0);
+    let read = read_after_a_burst(builder, 3).await?;
+    assert_eq!(read, (1, true));
+    Ok(())
+}

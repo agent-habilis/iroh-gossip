@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Channel capacity for broadcast subscriber event queue (one per topic)
-const TOPIC_EVENT_CAP: usize = 256;
+pub(super) const TOPIC_EVENT_CAP: usize = 256;
 
 /// How often a waiting broadcast checks the current queue pressure again.
 pub(super) const BROADCAST_RECHECK_INTERVAL: Duration = Duration::from_millis(10);
@@ -49,7 +49,14 @@ pub(super) struct TopicHandles {
 
 impl Default for TopicHandles {
     fn default() -> Self {
-        let (events, _) = broadcast::channel(TOPIC_EVENT_CAP);
+        Self::with_event_capacity(TOPIC_EVENT_CAP)
+    }
+}
+
+impl TopicHandles {
+    /// The handles of a topic whose event queue holds `capacity` events, 1 at least.
+    pub(super) fn with_event_capacity(capacity: usize) -> Self {
+        let (events, _) = broadcast::channel(capacity.max(1));
         Self {
             neighbors: Default::default(),
             command_receivers: 0,
