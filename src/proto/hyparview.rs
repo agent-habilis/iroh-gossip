@@ -3818,14 +3818,11 @@ mod tests {
             .collect()
     }
 
-    /// A node with no neighbor asks the peer that a shuffle teaches it, at the latest in the next
-    /// maintenance pass, 5 s later.
     #[test]
-    fn a_lone_node_asks_the_peer_of_a_shuffle_within_one_pass() {
+    fn a_lone_node_asks_the_peer_of_a_shuffle_at_once() {
         let mut state = new_state();
         let io = &mut Io::new();
         state.handle(InEvent::RecvMessage(1, shuffle_of(1, &[5])), io);
-        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
 
         assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
     }
@@ -3852,21 +3849,50 @@ mod tests {
         assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
     }
 
-    /// A node whose only link is an uncounted peer has no neighbor, however long it was so: the
-    /// peer of a shuffle is asked in the next maintenance pass.
+    /// A node whose only link is an uncounted peer has no neighbor, however long it was so.
     #[test]
-    fn a_node_with_only_an_uncounted_peer_asks_the_peer_of_a_shuffle_within_one_pass() {
+    fn a_node_with_only_an_uncounted_peer_asks_the_peer_of_a_shuffle_at_once() {
         let mut state = state_with_uncounted(5, 1, &[9]);
         let io = &mut Io::new();
         state.active_view.insert(9);
         for _ in 0..13 {
             state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
         }
+        io.clear();
         state.handle(InEvent::RecvMessage(9, shuffle_of(9, &[5])), io);
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    /// The maintenance pass recovers a node whose only link is an uncounted peer, in every pass.
+    #[test]
+    fn the_pass_recovers_a_node_with_only_an_uncounted_peer() {
+        let mut state = state_with_uncounted(5, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        for _ in 0..13 {
+            state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+        }
+        state.passive_view.insert(5);
         io.clear();
         state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
 
         assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    /// An unanswered request of the application ends at its timer, and a node with no neighbor
+    /// then asks a passive peer.
+    #[test]
+    fn the_end_of_an_unanswered_application_request_asks_a_passive_peer() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RequestNeighbor(10), io);
+        let timer = request_timer(io, 10);
+        state.passive_view.insert(11);
+        io.clear();
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(asks(io), vec![(11, Priority::High)], "{io:?}");
     }
 
     #[test]
