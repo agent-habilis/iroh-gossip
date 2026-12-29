@@ -3491,6 +3491,233 @@ mod tests {
             "the delays should vary, got {delays:?}"
         );
     }
+
+    /// How the joins of one kind of mesh ended, over all the seeds. The joins that did not end
+    /// are in `endless` only.
+    #[derive(Default)]
+    struct JoinCount {
+        /// The joins that left no counted member holding the joiner.
+        lost: u64,
+        /// The joins that still sent messages after [`MAX_JOIN_MESSAGES`].
+        endless: u64,
+        /// The most messages that one join sent.
+        worst_messages: usize,
+        /// The `Disconnect` messages that the joins sent. A node that makes room for a new link
+        /// sends one, so this counts the evictions.
+        disconnects: u64,
+    }
+
+    /// The messages after which [`deliver_join`] takes a join as one that does not end.
+    const MAX_JOIN_MESSAGES: usize = 5_000;
+
+    /// What [`deliver_join`] delivered.
+    #[derive(Default)]
+    struct Delivered {
+        messages: usize,
+        /// The `Disconnect` messages among them.
+        disconnects: usize,
+    }
+
+    /// The messages on their way and the timers that wait, each with the time at which it is due.
+    #[derive(Default)]
+    struct Wire {
+        /// Every message takes the same time, so the order of sending is the order of arrival.
+        messages: VecDeque<(Duration, u32, u32, Message<u32>)>,
+        timers: Vec<(Duration, u32, Timer<u32>)>,
+    }
+
+    impl Wire {
+        /// Takes what `node` did at the time `now`. The periodic timers stay out, so that the
+        /// exchange of one join can end.
+        fn take(&mut self, now: Duration, node: u32, io: &mut Io) {
+            const LATENCY: Duration = Duration::from_millis(50);
+            for event in io.drain(..) {
+                match event {
+                    TopicOut::SendMessage(to, topic::Message::Swarm(message)) => {
+                        self.messages.push_back((now + LATENCY, node, to, message));
+                    }
+                    TopicOut::ScheduleTimer(after, topic::Timer::Swarm(timer))
+                        if !matches!(timer, Timer::DoShuffle | Timer::DoMaintenance) =>
+                    {
+                        self.timers.push((now + after, node, timer));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Carries every message that `io` holds from `from`, and every one that they cause, and fires
+    /// the timers of the requests when they are due. A peer that no state answers for (an id above
+    /// the last state) takes its message and says nothing.
+    fn deliver_join(states: &mut [State<u32, StdRng>], from: u32, io: &mut Io) -> Delivered {
+        let mut wire = Wire::default();
+        let mut delivered = Delivered::default();
+        wire.take(Duration::ZERO, from, io);
+        while delivered.messages <= MAX_JOIN_MESSAGES {
+            let timer = (0..wire.timers.len()).min_by_key(|index| wire.timers[*index].0);
+            let arrival = wire.messages.front().map(|message| message.0);
+            match timer {
+                Some(index) if arrival.is_none_or(|arrival| wire.timers[index].0 < arrival) => {
+                    let (now, node, timer) = wire.timers.remove(index);
+                    states[node as usize].handle(InEvent::TimerExpired(timer), io);
+                    wire.take(now, node, io);
+                }
+                _ => {
+                    let Some((now, sender, to, message)) = wire.messages.pop_front() else {
+                        break;
+                    };
+                    delivered.messages += 1;
+                    delivered.disconnects += usize::from(matches!(message, Message::Disconnect(_)));
+                    if let Some(state) = states.get_mut(to as usize) {
+                        state.handle(InEvent::RecvMessage(sender, message), io);
+                        wire.take(now, to, io);
+                    }
+                }
+            }
+        }
+        delivered
+    }
+
+    /// How the views of a mesh are made before the joiner asks.
+    #[derive(Debug, Clone, Copy)]
+    enum Mesh {
+        /// Every view is set by hand: the contact node (0) holds all the members, and each member
+        /// holds the other members and the contact node. A view has room for at least as many
+        /// peers as there are members.
+        Clique,
+        /// The views come from the protocol: each member sends a `Join` to the contact node in
+        /// turn, so the capacity of the views and its evictions apply.
+        Built,
+    }
+
+    /// A joiner (`members + 1`) asks the contact node (0) of a mesh of `members` members
+    /// (`1..=members`). With `uncounted_contact`, the node 0 is a member and not the rendezvous:
+    /// it also holds an uncounted peer (100) that no state answers for, as a member holds the
+    /// rendezvous. Each state is seeded with `seed * 64 + id`.
+    ///
+    /// The uncounted peer answers nothing here. A real one, the rendezvous, passes a walk on, so
+    /// the count of lost joins of that case is an upper bound and not a rate of the product.
+    fn count_lost_joins(members: u32, mesh: Mesh, uncounted_contact: bool) -> JoinCount {
+        const UNCOUNTED: u32 = 100;
+        const SEEDS: u64 = 10_000;
+        let joiner = members + 1;
+        let config = match mesh {
+            Mesh::Clique => Config {
+                active_view_capacity: Config::default().active_view_capacity.max(members as usize),
+                ..Config::default()
+            },
+            Mesh::Built => Config::default(),
+        };
+        let mut count = JoinCount::default();
+        for seed in 0..SEEDS {
+            let mut states: Vec<State<u32, StdRng>> = (0..=joiner)
+                .map(|id| {
+                    let rng = StdRng::seed_from_u64(seed * 64 + u64::from(id));
+                    State::new(id, None, config.clone(), rng)
+                })
+                .collect();
+            let mut io = Io::new();
+            match mesh {
+                Mesh::Clique => {
+                    for id in 0..=members {
+                        for peer in (0..=members).filter(|peer| *peer != id) {
+                            states[id as usize].active_view.insert(peer);
+                        }
+                    }
+                }
+                Mesh::Built => {
+                    for member in 1..=members {
+                        states[member as usize].handle(InEvent::RequestJoin(0), &mut io);
+                        let _ = deliver_join(&mut states, member, &mut io);
+                    }
+                }
+            }
+            if uncounted_contact {
+                states[0].active_view.insert(UNCOUNTED);
+                states[0].uncounted.insert(UNCOUNTED);
+            }
+            states[joiner as usize].handle(InEvent::RequestJoin(0), &mut io);
+            let delivered = deliver_join(&mut states, joiner, &mut io);
+            if delivered.messages > MAX_JOIN_MESSAGES {
+                count.endless += 1;
+                continue;
+            }
+            count.worst_messages = count.worst_messages.max(delivered.messages);
+            count.disconnects += delivered.disconnects as u64;
+            let adopted =
+                (1..=members).any(|member| states[member as usize].active_view.contains(&joiner));
+            if !adopted {
+                count.lost += 1;
+            }
+        }
+        count
+    }
+
+    /// A walk that ends at the contact node adopts nobody: the contact holds the joiner already.
+    /// In a small mesh every walk of the full length can end there.
+    ///
+    /// A join may not cost more than it did. The bounds are what the commit before the rule of the
+    /// contact node gave on the same seeds: the messages of the worst join, the `Disconnect`
+    /// messages of all joins, and the joins that do not end. That commit loses 208 of 10 000 joins
+    /// in the clique of 3 members and 204 in the built mesh of 3. One bound is above its old
+    /// value: the worst join of the clique of 5 members was 77 messages and is 89, while the mean
+    /// fell from 50 to 35.
+    #[test]
+    fn a_joiner_that_asks_a_contact_node_gets_a_member_neighbor() {
+        // (members, the most messages of one join, the `Disconnect` messages of all the joins,
+        // the joins that do not end).
+        const CLIQUE: [(u32, usize, u64, u64); 4] = [
+            (2, 22, 0, 0),
+            (3, 31, 0, 0),
+            (5, 89, 45_061, 60),
+            (8, 140, 75_517, 139),
+        ];
+        const BUILT: [(u32, usize, u64, u64); 4] = [
+            (2, 22, 0, 0),
+            (3, 31, 0, 0),
+            (5, 80, 21_944, 0),
+            (8, 106, 59_933, 0),
+        ];
+        for (mesh, bounds) in [(Mesh::Clique, CLIQUE), (Mesh::Built, BUILT)] {
+            for (members, worst, disconnects, endless) in bounds {
+                let count = count_lost_joins(members, mesh, false);
+                let cell = format!("{mesh:?} mesh of {members} members");
+                assert_eq!(count.lost, 0, "{cell}: lost joins");
+                assert!(
+                    count.worst_messages <= worst,
+                    "{cell}: one join sent {} messages, the bound is {worst}",
+                    count.worst_messages
+                );
+                assert!(
+                    count.disconnects <= disconnects,
+                    "{cell}: {} disconnects, the bound is {disconnects}",
+                    count.disconnects
+                );
+                assert!(
+                    count.endless <= endless,
+                    "{cell}: {} joins did not end, the bound is {endless}",
+                    count.endless
+                );
+            }
+        }
+    }
+
+    /// A member that is the contact node holds the rendezvous too, an uncounted peer that is no
+    /// member. The walk that ends at it adopts nobody, so the introduction must go to a counted
+    /// peer.
+    #[test]
+    fn a_contact_node_that_holds_an_uncounted_peer_introduces_the_joiner_to_a_member() {
+        for mesh in [Mesh::Clique, Mesh::Built] {
+            for members in [2, 3, 5, 8] {
+                let count = count_lost_joins(members, mesh, true);
+                assert_eq!(
+                    count.lost, 0,
+                    "{mesh:?} mesh of {members} members and an uncounted peer: lost joins"
+                );
+            }
+        }
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
