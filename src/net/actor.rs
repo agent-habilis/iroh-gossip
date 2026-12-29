@@ -602,6 +602,15 @@ impl Actor {
             self.state.topics.entry(topic_id).or_insert_with(|| {
                 TopicHandles::with_event_capacity(self.state.topic_event_capacity)
             });
+        // The watch is a copy of the neighbors of the protocol, and follows its events.
+        debug_assert_eq!(
+            *neighbors.borrow(),
+            self.proto
+                .neighbors(&topic_id)
+                .copied()
+                .collect::<indexmap::IndexSet<_>>(),
+            "the watch and the protocol do not hold the same neighbors"
+        );
         let subscriber =
             topic_subscriber_loop(events_tx, events.subscribe(), neighbors.subscribe());
         let forwarder = async move {

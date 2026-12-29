@@ -229,8 +229,10 @@ impl Builder {
     /// Sets whether the membership messages carry the data of the peers, which is their addresses.
     ///
     /// By default this is `true`. With `false`, the node tells no address, and it drops the
-    /// addresses in each message that it receives. The application must then give the addresses of
-    /// the peers to an address lookup of the endpoint.
+    /// addresses in each message that it receives. So it also removes the addresses of other peers
+    /// that pass through it, and no node gets them from it. In a swarm where one node has `false`,
+    /// each node needs an address lookup of the endpoint to which the application gives the
+    /// addresses of the peers.
     pub fn peer_data(mut self, carry: bool) -> Self {
         self.config.peer_data = carry;
         self
