@@ -3735,6 +3735,181 @@ mod tests {
             }
         }
     }
+
+    /// A shuffle whose walk ends at the receiver, from `origin`, with the peers `nodes`.
+    fn shuffle_of(origin: u32, nodes: &[u32]) -> Message<u32> {
+        Message::Shuffle(Shuffle {
+            origin,
+            nodes: nodes.iter().map(|id| (*id, None).into()).collect(),
+            ttl: Ttl(0),
+        })
+    }
+
+    fn shuffle_reply_of(nodes: &[u32]) -> Message<u32> {
+        Message::ShuffleReply(ShuffleReply {
+            nodes: nodes.iter().map(|id| (*id, None).into()).collect(),
+        })
+    }
+
+    /// The peers that `io` holds a `Neighbor` for, with the priorities.
+    fn asks(io: &Io) -> Vec<(u32, Priority)> {
+        io.iter()
+            .filter_map(|event| match event {
+                TopicOut::SendMessage(to, topic::Message::Swarm(Message::Neighbor(neighbor))) => {
+                    Some((*to, neighbor.priority.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A node with no neighbor asks the peer that a shuffle teaches it, at the latest in the next
+    /// maintenance pass, 5 s later.
+    #[test]
+    fn a_lone_node_asks_the_peer_of_a_shuffle_within_one_pass() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_of(1, &[5])), io);
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    #[test]
+    fn a_lone_node_asks_the_peer_of_a_shuffle_reply_at_once() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[5])), io);
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    #[test]
+    fn a_lone_node_asks_the_joiner_of_a_forward_join_at_once() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        let walk = Message::ForwardJoin(ForwardJoin {
+            peer: (5, None).into(),
+            ttl: Ttl(6),
+        });
+        state.handle(InEvent::RecvMessage(1, walk), io);
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    /// A node whose only link is an uncounted peer has no neighbor, however long it was so: the
+    /// peer of a shuffle is asked in the next maintenance pass.
+    #[test]
+    fn a_node_with_only_an_uncounted_peer_asks_the_peer_of_a_shuffle_within_one_pass() {
+        let mut state = state_with_uncounted(5, 1, &[9]);
+        let io = &mut Io::new();
+        state.active_view.insert(9);
+        for _ in 0..13 {
+            state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+        }
+        state.handle(InEvent::RecvMessage(9, shuffle_of(9, &[5])), io);
+        io.clear();
+        state.handle(InEvent::TimerExpired(Timer::DoMaintenance), io);
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    #[test]
+    fn a_high_priority_request_after_a_refused_low_one_is_answered() {
+        let mut state = full_peer(2, 1);
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(5, neighbor_request(Priority::Low)), io);
+        assert!(asks(io).is_empty(), "the premise: refused. {io:?}");
+        io.clear();
+        state.handle(
+            InEvent::RecvMessage(5, neighbor_request(Priority::High)),
+            io,
+        );
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    /// A peer that a random eviction removed has maybe no neighbor left, and asks again at once.
+    /// It gets an answer, else the link is up on one side only.
+    #[test]
+    fn a_peer_that_a_random_eviction_removed_gets_an_answer_to_its_next_request() {
+        let mut state = node(0, 1, &[]);
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(5, neighbor_request(Priority::Low)), io);
+        state.handle(
+            InEvent::RecvMessage(6, neighbor_request(Priority::High)),
+            io,
+        );
+        assert!(!state.active_view.contains(&5), "the premise: evicted");
+        io.clear();
+        state.handle(
+            InEvent::RecvMessage(5, neighbor_request(Priority::High)),
+            io,
+        );
+
+        assert_eq!(asks(io), vec![(5, Priority::High)], "{io:?}");
+    }
+
+    /// Each ask with high priority makes a full peer drop a link. A lone node has no more of them
+    /// in flight than its view has places.
+    #[test]
+    fn a_lone_node_has_no_more_high_asks_in_flight_than_its_view_holds() {
+        let mut batch = new_state();
+        let io = &mut Io::new();
+        batch.handle(
+            InEvent::RecvMessage(
+                1,
+                shuffle_reply_of(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+            ),
+            io,
+        );
+        assert_eq!(asks(io).len(), 1, "1 reply with 10 peers: {io:?}");
+
+        let mut state = new_state();
+        let io = &mut Io::new();
+        for peer in 10..20 {
+            state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[peer])), io);
+        }
+        assert_eq!(asks(io).len(), 5, "10 replies with 1 peer each: {io:?}");
+    }
+
+    #[test]
+    fn a_node_with_a_neighbor_asks_nobody_because_of_a_shuffle_that_it_takes_in() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.active_view.insert(1);
+        state.handle(InEvent::RecvMessage(1, shuffle_of(2, &[5])), io);
+
+        assert!(asks(io).is_empty(), "{io:?}");
+    }
+
+    /// The application leaves a peer that the node asked and that has not answered yet, on a slow
+    /// dial. The answer comes after the timer of the request: it does not end the leave.
+    #[test]
+    fn a_late_answer_of_a_left_peer_does_not_end_the_leave() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[5])), io);
+        let timer = io
+            .iter()
+            .find_map(|event| match event {
+                TopicOut::ScheduleTimer(
+                    _,
+                    topic::Timer::Swarm(timer @ Timer::PendingNeighborRequest(5, _)),
+                ) => Some(timer.clone()),
+                _ => None,
+            })
+            .expect("the request has a timer");
+        state.handle(InEvent::Leave(vec![5]), io);
+        state.handle(InEvent::TimerExpired(timer), io);
+        io.clear();
+        state.handle(
+            InEvent::RecvMessage(5, neighbor_request(Priority::High)),
+            io,
+        );
+
+        assert!(!state.active_view.contains(&5), "{io:?}");
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
