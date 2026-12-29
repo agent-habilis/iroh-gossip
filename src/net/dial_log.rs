@@ -46,12 +46,14 @@ pub(super) enum DialFailure {
 
 impl DialFailure {
     /// `endpoint` is the one that dialed.
-    pub(super) fn of(err: &ConnectError, _endpoint: &Endpoint) -> Self {
+    pub(super) fn of(err: &ConnectError, endpoint: &Endpoint) -> Self {
         if dial_had_no_address(err) {
             Self::NoAddress
         } else if dial_was_refused(err) {
             Self::Refused
-        } else if dial_was_closed_locally(err) {
+        } else if dial_was_closed_locally(err)
+            || (dial_found_an_actor_stopped(err) && close_has_started(endpoint))
+        {
             Self::ClosedLocally
         } else if dial_timed_out(err) {
             Self::TimedOut
@@ -186,6 +188,29 @@ fn dial_was_closed_locally(err: &ConnectError) -> bool {
             ..
         }
     )
+}
+
+/// Whether a part of our endpoint that the dial needs had stopped. The close of the endpoint
+/// stops these parts, so this is our own close only if [`close_has_started`]. On an open
+/// endpoint a part that stopped is a fault.
+fn dial_found_an_actor_stopped(err: &ConnectError) -> bool {
+    use iroh::endpoint::{ConnectWithOptsError, ConnectingError};
+    matches!(
+        err,
+        ConnectError::Connect {
+            source: ConnectWithOptsError::InternalConsistencyError { .. },
+            ..
+        } | ConnectError::Connecting {
+            source: ConnectingError::InternalConsistencyError { .. },
+            ..
+        }
+    )
+}
+
+/// Whether the close of `endpoint` has begun. [`Endpoint::is_closed`] is true only when the
+/// close is done, and the parts of the endpoint stop before that.
+fn close_has_started(endpoint: &Endpoint) -> bool {
+    n0_future::future::now_or_never(endpoint.closed()).is_some()
 }
 
 /// Whether the dial ended because the peer never answered.
