@@ -144,6 +144,31 @@ async fn a_dial_of_a_peer_that_no_view_holds_brings_no_address_back() -> Result 
     Ok(())
 }
 
+/// The protocol forgets a neighbor whose connection closed, and can dial it again: a node with no
+/// neighbor rejoins a recent one. Only what the lookup heard of it lately helps that dial.
+#[tokio::test]
+#[traced_test]
+async fn a_dial_of_a_forgotten_neighbor_that_was_named_lately_has_the_address() -> Result {
+    let topic: TopicId = blake3::hash(b"addresses").into();
+    let (neighbor, other) = (peer(1), peer(2));
+    let mut actor = full_actor(topic, neighbor).await?;
+    // The neighbor is named again and again, past the retention.
+    for _ in 0..6 {
+        tokio::time::sleep(RETENTION / 4).await;
+        let reply = hyparview::Message::test_shuffle_reply_with_data(&[neighbor], data([1]));
+        receive(&mut actor, topic, other, reply);
+    }
+    disconnected(&mut actor, neighbor);
+    let join = ProtoCommand::Join(vec![neighbor]);
+    actor.handle_in_event(InEvent::Command(topic, join), Instant::now());
+    assert!(actor.state.dialer.is_dialing(neighbor), "no dial");
+    assert_eq!(
+        addresses(&actor, neighbor).await,
+        [TransportAddr::Ip(ip(1))]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[traced_test]
 async fn a_dial_does_not_bring_in_a_relay_url_that_the_filter_refuses() -> Result {
