@@ -4196,6 +4196,57 @@ mod tests {
         assert!(state.active_view.contains(&5), "{io:?}");
         assert_eq!(asks(io), vec![(5, Priority::Low)], "{io:?}");
     }
+    /// The timer of 1 s that `io` holds.
+    fn timer_of_1_s(io: &Io) -> Timer<u32> {
+        io.iter()
+            .find_map(|event| match event {
+                TopicOut::ScheduleTimer(after, topic::Timer::Swarm(timer))
+                    if *after == Duration::from_secs(1) =>
+                {
+                    Some(timer.clone())
+                }
+                _ => None,
+            })
+            .expect("a timer of 1 s")
+    }
+
+    /// A dial to a peer that is gone can hang: the ask holds back the next one for 1 s only.
+    #[test]
+    fn a_silent_high_ask_holds_back_the_next_one_for_1_s() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[10, 11])), io);
+        let first = asks(io).first().expect("an ask").0;
+        let timer = timer_of_1_s(io);
+        io.clear();
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert_eq!(asks(io), vec![(21 - first, Priority::High)], "{io:?}");
+        io.clear();
+        state.handle(
+            InEvent::RecvMessage(first, neighbor_request(Priority::High)),
+            io,
+        );
+        assert!(state.active_view.contains(&first), "{io:?}");
+        assert!(asks(io).is_empty(), "the first ask is still valid: {io:?}");
+    }
+
+    #[test]
+    fn an_answer_to_a_high_ask_ends_the_row() {
+        let mut state = new_state();
+        let io = &mut Io::new();
+        state.handle(InEvent::RecvMessage(1, shuffle_reply_of(&[10, 11])), io);
+        let first = asks(io).first().expect("an ask").0;
+        let timer = timer_of_1_s(io);
+        state.handle(
+            InEvent::RecvMessage(first, neighbor_request(Priority::High)),
+            io,
+        );
+        io.clear();
+        state.handle(InEvent::TimerExpired(timer), io);
+
+        assert!(asks(io).is_empty(), "{io:?}");
+    }
 }
 
 /// Tests of single nodes and of small meshes with every message delivered by hand.
