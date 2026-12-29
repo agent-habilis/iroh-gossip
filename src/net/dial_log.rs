@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use iroh::{endpoint::ConnectError, EndpointId};
+use iroh::{endpoint::ConnectError, Endpoint, EndpointId};
 use n0_future::time::{Duration, Instant};
 
 /// How long a peer can fail the dial for want of an address before the log says so at `warn`.
@@ -45,7 +45,8 @@ pub(super) enum DialFailure {
 }
 
 impl DialFailure {
-    pub(super) fn of(err: &ConnectError) -> Self {
+    /// `endpoint` is the one that dialed.
+    pub(super) fn of(err: &ConnectError, _endpoint: &Endpoint) -> Self {
         if dial_had_no_address(err) {
             Self::NoAddress
         } else if dial_was_refused(err) {
@@ -220,7 +221,12 @@ fn dial_had_no_address(err: &ConnectError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use iroh::{endpoint::presets, Endpoint, SecretKey};
+    use iroh::{
+        address_lookup::{self, AddressLookup},
+        endpoint::presets,
+        Endpoint, SecretKey,
+    };
+    use n0_future::boxed::BoxStream;
 
     use super::*;
     use crate::net::ALPN;
@@ -354,7 +360,7 @@ mod tests {
             .connect_with_opts(to, ALPN, Default::default())
             .await
             .expect_err("the dial fails");
-        DialFailure::of(&ConnectError::from(err))
+        DialFailure::of(&ConnectError::from(err), endpoint)
     }
 
     async fn endpoint() -> Endpoint {
@@ -383,6 +389,53 @@ mod tests {
             DialFailure::Other
         );
         endpoint.close().await;
+    }
+
+    /// An address lookup that never answers, so a dial of a peer without an address waits
+    /// until the endpoint closes.
+    #[derive(Debug)]
+    struct SilentLookup;
+
+    impl AddressLookup for SilentLookup {
+        fn resolve(
+            &self,
+            _id: EndpointId,
+        ) -> Option<BoxStream<Result<address_lookup::Item, address_lookup::Error>>> {
+            Some(Box::pin(n0_future::stream::pending()))
+        }
+    }
+
+    /// The error of a dial that waits when its endpoint closes, and that endpoint.
+    async fn dial_cut_by_a_close() -> (ConnectError, Endpoint) {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .address_lookup(SilentLookup)
+            .bind()
+            .await
+            .expect("bind");
+        let dialer = endpoint.clone();
+        let dial = tokio::spawn(async move { dialer.connect(peer(9), ALPN).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!dial.is_finished(), "the dial waits for the lookup");
+        endpoint.close().await;
+        let err = dial.await.unwrap().expect_err("the dial fails");
+        (err, endpoint)
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_waits_when_our_endpoint_closes_is_read_as_our_own_close() {
+        let (err, closed) = dial_cut_by_a_close().await;
+        let failure = DialFailure::of(&err, &closed);
+        assert_eq!(failure, DialFailure::ClosedLocally, "{err:#}");
+    }
+
+    /// The same error on an endpoint that is open means that a part of it stopped, which is a
+    /// fault.
+    #[tokio::test]
+    async fn the_error_of_a_close_is_another_error_on_an_open_endpoint() {
+        let (err, _closed) = dial_cut_by_a_close().await;
+        let open = endpoint().await;
+        assert_eq!(DialFailure::of(&err, &open), DialFailure::Other, "{err:#}");
+        open.close().await;
     }
 
     #[tokio::test]

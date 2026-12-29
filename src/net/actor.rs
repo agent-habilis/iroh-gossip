@@ -491,7 +491,7 @@ impl Actor {
             .any(|topic| self.proto.neighbors(topic).next().is_some());
         let level = self.state.dial_log.level(
             peer_id,
-            DialFailure::of(err),
+            DialFailure::of(err, &self.endpoint),
             node_has_neighbor,
             Instant::now(),
         );
