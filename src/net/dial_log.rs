@@ -17,8 +17,12 @@ use n0_future::time::{Duration, Instant};
 /// few hundred ms later, so a short gap is the normal case.
 pub(super) const NO_ADDRESS_WARN_AFTER: Duration = Duration::from_secs(30);
 
-/// How long a node may have a topic and no neighbor before a dial that times out is a warning.
-pub(super) const ALONE_WARN_AFTER: Duration = Duration::from_secs(30);
+/// How long a node can have a topic and no neighbor before a dial that times out is a warning.
+///
+/// A dial to a silent peer lasts the idle timeout of its connection, 30 s by default. The limit
+/// is longer than 1 whole dial: 1 dead peer is no warning, and a second round that fails is. A
+/// user who configures a dial limit longer than this can get the warning at the first dial.
+pub(super) const ALONE_WARN_AFTER: Duration = Duration::from_secs(60);
 
 /// A run of failed dials for want of an address ends when the peer is not dialed for this long,
 /// so the entry of a peer that is gone does not stay. Twice the bound of the warning, so that a
@@ -381,7 +385,7 @@ mod tests {
     fn a_timeout_of_a_node_that_is_not_alone_is_debug() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
         log.note_alone(false, t0);
-        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(31));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(61));
         assert_eq!(level, Level::Debug);
     }
 
@@ -389,7 +393,7 @@ mod tests {
     fn a_timeout_of_a_node_alone_for_a_short_time_is_debug() {
         let t0 = Instant::now();
         let mut log = alone_since(t0);
-        for s in [0, 10, 30] {
+        for s in [0, 30, 60] {
             let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(s));
             assert_eq!(level, Level::Debug, "at {s} s");
         }
@@ -401,10 +405,13 @@ mod tests {
         let mut log = alone_since(t0);
         // A later note of the same spell does not start it again.
         log.note_alone(true, t0 + secs(20));
-        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(31));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(61));
         assert_eq!(level, Level::Warn);
-        let level = log.level(peer(2), DialFailure::TimedOut, t0 + secs(40));
-        assert_eq!(level, Level::Debug);
+        // 1 warning per time alone, also when it lasts for hours.
+        for s in [70, 3600, 36_000] {
+            let level = log.level(peer(2), DialFailure::TimedOut, t0 + secs(s));
+            assert_eq!(level, Level::Debug, "at {s} s");
+        }
     }
 
     #[test]
@@ -413,9 +420,9 @@ mod tests {
         let mut log = alone_since(t0);
         log.note_alone(false, t0 + secs(20));
         log.note_alone(true, t0 + secs(25));
-        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(50));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(85));
         assert_eq!(level, Level::Debug);
-        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(56));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(86));
         assert_eq!(level, Level::Warn);
     }
 
