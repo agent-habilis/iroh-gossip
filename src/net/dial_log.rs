@@ -3,6 +3,9 @@
 //! A gossip node dials peers that it learned by id, peers of a passive view that are gone, and
 //! peers that close. Most failed dials are the normal case and stay at `debug`. A dial that
 //! fails for a reason that the node must fix, or that lasts, is a `warn`.
+//!
+//! A dial that times out is one of the normal cases while the node has a neighbor, or for a short
+//! time without one. A node that stays alone has lost the swarm, and the log says so.
 
 use std::collections::HashMap;
 
@@ -13,6 +16,9 @@ use n0_future::time::{Duration, Instant};
 /// The address of a peer that the gossip learned from the overlay comes from the application a
 /// few hundred ms later, so a short gap is the normal case.
 pub(super) const NO_ADDRESS_WARN_AFTER: Duration = Duration::from_secs(30);
+
+/// How long a node may have a topic and no neighbor before a dial that times out is a warning.
+pub(super) const ALONE_WARN_AFTER: Duration = Duration::from_secs(30);
 
 /// A run of failed dials for want of an address ends when the peer is not dialed for this long,
 /// so the entry of a peer that is gone does not stay. Twice the bound of the warning, so that a
@@ -72,39 +78,66 @@ struct NoAddressSpell {
     warned: bool,
 }
 
+/// Since when the node has a topic and no neighbor, and whether the log said so.
+#[derive(Debug)]
+struct AloneSpell {
+    since: Instant,
+    warned: bool,
+}
+
 /// Decides the level of each failed dial. It keeps the peers whose last dial failed for want of
-/// an address, so that the log says so once per spell and not once per dial.
+/// an address, and the time the node has been alone, so that the log says each once per spell and
+/// not once per dial.
 #[derive(Debug, Default)]
 pub(super) struct DialLog {
     spells: HashMap<EndpointId, NoAddressSpell>,
+    alone: Option<AloneSpell>,
 }
 
 impl DialLog {
-    /// The level for a failed dial of `peer`. `node_has_neighbor` tells if the node has a
-    /// neighbor in any topic.
-    pub(super) fn level(
-        &mut self,
-        peer: EndpointId,
-        failure: DialFailure,
-        node_has_neighbor: bool,
-        now: Instant,
-    ) -> Level {
+    /// Notes whether the node is alone: it has a topic, and no neighbor in any topic. A node
+    /// with no topic has nobody to miss.
+    pub(super) fn note_alone(&mut self, alone: bool, now: Instant) {
+        if alone {
+            self.alone.get_or_insert(AloneSpell {
+                since: now,
+                warned: false,
+            });
+        } else {
+            self.alone = None;
+        }
+    }
+
+    /// The level for a failed dial of `peer`.
+    pub(super) fn level(&mut self, peer: EndpointId, failure: DialFailure, now: Instant) -> Level {
         if failure != DialFailure::NoAddress {
             self.spells.remove(&peer);
         }
         match failure {
             DialFailure::NoAddress if self.no_address_warning_is_due(peer, now) => Level::Warn,
-            DialFailure::NoAddress | DialFailure::Refused | DialFailure::ClosedLocally => {
-                Level::Debug
-            }
-            DialFailure::TimedOut if node_has_neighbor => Level::Debug,
-            DialFailure::TimedOut | DialFailure::Other => Level::Warn,
+            DialFailure::TimedOut if self.alone_warning_is_due(now) => Level::Warn,
+            DialFailure::NoAddress
+            | DialFailure::Refused
+            | DialFailure::ClosedLocally
+            | DialFailure::TimedOut => Level::Debug,
+            DialFailure::Other => Level::Warn,
         }
     }
 
     /// Ends the spell of a peer whose dial worked.
     pub(super) fn succeeded(&mut self, peer: EndpointId) {
         self.spells.remove(&peer);
+    }
+
+    /// Returns `true` once per spell: when the node has been alone for longer than
+    /// [`ALONE_WARN_AFTER`].
+    fn alone_warning_is_due(&mut self, now: Instant) -> bool {
+        let Some(spell) = &mut self.alone else {
+            return false;
+        };
+        let due = !spell.warned && now.saturating_duration_since(spell.since) > ALONE_WARN_AFTER;
+        spell.warned |= due;
+        due
     }
 
     /// Returns `true` once per spell: when the peer has had no address for longer than
@@ -271,7 +304,7 @@ mod tests {
     fn a_dial_without_an_address_is_debug_for_a_short_gap() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
         for s in [0, 10, 30] {
-            let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(s));
+            let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(s));
             assert_eq!(level, Level::Debug, "at {s} s");
         }
     }
@@ -279,83 +312,118 @@ mod tests {
     #[test]
     fn a_dial_without_an_address_warns_once_per_spell() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
-        log.level(peer(1), DialFailure::NoAddress, true, t0);
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(31));
+        log.level(peer(1), DialFailure::NoAddress, t0);
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(31));
         assert_eq!(level, Level::Warn);
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(40));
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(40));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
     fn a_spell_without_an_address_ends_after_60_s_without_a_dial() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
-        log.level(peer(1), DialFailure::NoAddress, true, t0);
-        log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(31));
+        log.level(peer(1), DialFailure::NoAddress, t0);
+        log.level(peer(1), DialFailure::NoAddress, t0 + secs(31));
         // 61 s after the last dial: a new spell, so a short gap again.
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(92));
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(92));
         assert_eq!(level, Level::Debug);
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(124));
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(124));
         assert_eq!(level, Level::Warn);
     }
 
     #[test]
     fn another_failure_ends_the_spell_without_an_address() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
-        log.level(peer(1), DialFailure::NoAddress, true, t0);
-        log.level(peer(1), DialFailure::Refused, true, t0 + secs(20));
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(35));
+        log.level(peer(1), DialFailure::NoAddress, t0);
+        log.level(peer(1), DialFailure::Refused, t0 + secs(20));
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(35));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
     fn a_dial_that_works_ends_the_spell_without_an_address() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
-        log.level(peer(1), DialFailure::NoAddress, true, t0);
+        log.level(peer(1), DialFailure::NoAddress, t0);
         log.succeeded(peer(1));
-        let level = log.level(peer(1), DialFailure::NoAddress, true, t0 + secs(35));
+        let level = log.level(peer(1), DialFailure::NoAddress, t0 + secs(35));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
     fn a_spell_of_one_peer_does_not_warn_for_another() {
         let (mut log, t0) = (DialLog::default(), Instant::now());
-        log.level(peer(1), DialFailure::NoAddress, true, t0);
-        let level = log.level(peer(2), DialFailure::NoAddress, true, t0 + secs(31));
+        log.level(peer(1), DialFailure::NoAddress, t0);
+        let level = log.level(peer(2), DialFailure::NoAddress, t0 + secs(31));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
     fn a_refusal_is_debug() {
-        let level = DialLog::default().level(peer(1), DialFailure::Refused, false, Instant::now());
+        let level = DialLog::default().level(peer(1), DialFailure::Refused, Instant::now());
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
     fn a_dial_that_our_own_close_ends_is_debug() {
         let log = &mut DialLog::default();
-        let level = log.level(peer(1), DialFailure::ClosedLocally, false, Instant::now());
+        let level = log.level(peer(1), DialFailure::ClosedLocally, Instant::now());
+        assert_eq!(level, Level::Debug);
+    }
+
+    /// A log of a node that has been alone since `since`.
+    fn alone_since(since: Instant) -> DialLog {
+        let mut log = DialLog::default();
+        log.note_alone(true, since);
+        log
+    }
+
+    #[test]
+    fn a_timeout_of_a_node_that_is_not_alone_is_debug() {
+        let (mut log, t0) = (DialLog::default(), Instant::now());
+        log.note_alone(false, t0);
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(31));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
-    fn a_timeout_beside_a_neighbor_is_debug() {
-        let log = &mut DialLog::default();
-        let level = log.level(peer(1), DialFailure::TimedOut, true, Instant::now());
+    fn a_timeout_of_a_node_alone_for_a_short_time_is_debug() {
+        let t0 = Instant::now();
+        let mut log = alone_since(t0);
+        for s in [0, 10, 30] {
+            let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(s));
+            assert_eq!(level, Level::Debug, "at {s} s");
+        }
+    }
+
+    #[test]
+    fn a_timeout_of_a_node_that_stays_alone_warns_once() {
+        let t0 = Instant::now();
+        let mut log = alone_since(t0);
+        // A later note of the same spell does not start it again.
+        log.note_alone(true, t0 + secs(20));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(31));
+        assert_eq!(level, Level::Warn);
+        let level = log.level(peer(2), DialFailure::TimedOut, t0 + secs(40));
         assert_eq!(level, Level::Debug);
     }
 
     #[test]
-    fn a_timeout_without_a_neighbor_is_a_warning() {
-        let log = &mut DialLog::default();
-        let level = log.level(peer(1), DialFailure::TimedOut, false, Instant::now());
+    fn a_neighbor_ends_the_time_alone() {
+        let t0 = Instant::now();
+        let mut log = alone_since(t0);
+        log.note_alone(false, t0 + secs(20));
+        log.note_alone(true, t0 + secs(25));
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(50));
+        assert_eq!(level, Level::Debug);
+        let level = log.level(peer(1), DialFailure::TimedOut, t0 + secs(56));
         assert_eq!(level, Level::Warn);
     }
 
     #[test]
-    fn another_error_is_a_warning() {
-        for has_neighbor in [true, false] {
-            let log = &mut DialLog::default();
-            let level = log.level(peer(1), DialFailure::Other, has_neighbor, Instant::now());
+    fn another_error_is_a_warning_from_the_first_moment() {
+        let t0 = Instant::now();
+        for mut log in [DialLog::default(), alone_since(t0)] {
+            let level = log.level(peer(1), DialFailure::Other, t0);
             assert_eq!(level, Level::Warn);
         }
     }
@@ -371,12 +439,12 @@ mod tests {
         };
         for i in 0..=MAX_NO_ADDRESS_SPELLS {
             let at = t0 + Duration::from_millis(i as u64);
-            log.level(key(i), DialFailure::NoAddress, true, at);
+            log.level(key(i), DialFailure::NoAddress, at);
         }
         assert_eq!(log.spells.len(), MAX_NO_ADDRESS_SPELLS);
         assert!(!log.spells.contains_key(&key(0)), "the oldest peer stays");
         // The first peer lost its spell, so its next dial starts a new one.
-        let level = log.level(key(0), DialFailure::NoAddress, true, t0 + secs(31));
+        let level = log.level(key(0), DialFailure::NoAddress, t0 + secs(31));
         assert_eq!(level, Level::Debug);
     }
 

@@ -495,17 +495,8 @@ impl Actor {
     }
 
     fn log_failed_dial(&mut self, peer_id: EndpointId, err: &iroh::endpoint::ConnectError) {
-        let node_has_neighbor = self
-            .state
-            .topics
-            .keys()
-            .any(|topic| self.proto.neighbors(topic).next().is_some());
-        let level = self.state.dial_log.level(
-            peer_id,
-            DialFailure::of(err, &self.endpoint),
-            node_has_neighbor,
-            Instant::now(),
-        );
+        let failure = DialFailure::of(err, &self.endpoint);
+        let level = self.state.dial_log.level(peer_id, failure, Instant::now());
         match level {
             Level::Debug => debug!(peer = %peer_id.fmt_short(), "dial failed: {err}"),
             Level::Warn => warn!(peer = %peer_id.fmt_short(), "dial failed: {err:#}"),
@@ -647,6 +638,16 @@ impl Actor {
     fn handle_in_event(&mut self, event: InEvent, now: Instant) {
         self.handle_with_follow_ups(event, now);
         self.process_quit_queue();
+        self.note_alone(now);
+    }
+
+    /// Tells the dial log whether the node is alone. Each change of a topic or of a neighbor
+    /// comes from an event, so this runs after each one.
+    fn note_alone(&mut self, now: Instant) {
+        let mut topics = self.state.topics.keys();
+        let alone = !self.state.topics.is_empty()
+            && !topics.any(|topic| self.proto.neighbors(topic).next().is_some());
+        self.state.dial_log.note_alone(alone, now);
     }
 
     /// Starts a dial of `peer`, if none runs. Each dial starts here or after
