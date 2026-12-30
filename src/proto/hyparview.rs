@@ -797,7 +797,12 @@ where
             self.passive_view.remove(&peer);
             self.alive_disconnect_peers.remove(&peer);
             // A pending request stays: the reply of the peer can be in flight, see `on_neighbor`.
-            self.pending_joins.remove(&peer);
+            // So can the answer to a pending `Join`, which we then wait for in the same way.
+            if self.pending_joins.remove(&peer).is_some()
+                && !self.pending_neighbor_requests.contains_key(&peer)
+            {
+                self.await_late_join_answer(peer, io);
+            }
             self.refused.remove(&peer);
             if let Some(index) = self.active_view.get_index_of(&peer) {
                 self.active_view.remove_index(index);
@@ -806,6 +811,16 @@ where
             }
             self.forget_peer(&peer);
         }
+    }
+
+    /// Keeps the `Join` to the left `peer` as a request, so that its `Neighbor` is read as the
+    /// answer to it and does not end the leave. The entry ends with the answer, at the latest
+    /// after `LATE_ANSWER_TIMEOUT`, or when `peer` drops out of the list of left peers.
+    fn await_late_join_answer(&mut self, peer: PI, io: &mut impl IO<PI>) {
+        let id = self.next_neighbor_request;
+        self.next_neighbor_request += 1;
+        self.pending_neighbor_requests.insert(peer, id);
+        io.schedule(LATE_ANSWER_TIMEOUT, Timer::LeftNeighborRequest(peer, id));
     }
 
     /// Forgets that the application left `peer`.
@@ -4425,6 +4440,93 @@ mod tests {
 
         assert!(state.active_view.contains(&5), "{io:?}");
     }
+    /// A node joins 5 and leaves it before the answer. Returns the timers of the leave.
+    fn leave_with_a_join_in_flight(state: &mut State<u32, StdRng>) -> Vec<Timer<u32>> {
+        let io = &mut Io::new();
+        state.handle(InEvent::RequestJoin(5), io);
+        io.clear();
+        state.handle(InEvent::Leave(vec![5]), io);
+        io.iter()
+            .filter_map(|event| match event {
+                TopicOut::ScheduleTimer(_, topic::Timer::Swarm(timer)) => Some(timer.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sent_disconnect(io: &Io, peer: u32) -> bool {
+        io.iter().any(|event| {
+            matches!(
+                event,
+                TopicOut::SendMessage(to, topic::Message::Swarm(Message::Disconnect(_)))
+                    if *to == peer
+            )
+        })
+    }
+
+    fn recv_high_request_of_5(state: &mut State<u32, StdRng>) -> Io {
+        let mut io = Io::new();
+        let message = neighbor_request(Priority::High);
+        state.handle(InEvent::RecvMessage(5, message), &mut io);
+        io
+    }
+
+    /// The peer answers a `Join` with high priority, which also a request of a lone peer has.
+    #[test]
+    fn a_late_answer_to_a_join_does_not_end_a_leave() {
+        let mut state = new_state();
+        leave_with_a_join_in_flight(&mut state);
+        let io = recv_high_request_of_5(&mut state);
+
+        assert!(!state.active_view.contains(&5), "{io:?}");
+        assert!(sent_disconnect(&io, 5), "{io:?}");
+        assert!(!state.wants_connection(&5));
+    }
+
+    /// The answer took the mark of the `Join`, so the next request is one of the peer.
+    #[test]
+    fn a_left_peer_gets_in_with_a_request_after_its_late_answer() {
+        let mut state = new_state();
+        leave_with_a_join_in_flight(&mut state);
+        recv_high_request_of_5(&mut state);
+        let io = recv_high_request_of_5(&mut state);
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+    }
+
+    #[test]
+    fn the_join_of_a_left_peer_is_forgotten_in_the_end() {
+        let mut state = new_state();
+        for timer in leave_with_a_join_in_flight(&mut state) {
+            state.handle(InEvent::TimerExpired(timer), &mut Io::new());
+        }
+        assert!(!state.wants_connection(&5));
+        let io = recv_high_request_of_5(&mut state);
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+    }
+
+    #[test]
+    fn a_rejoin_after_a_leave_with_a_join_in_flight_gets_in() {
+        let mut state = new_state();
+        leave_with_a_join_in_flight(&mut state);
+        state.handle(InEvent::RequestJoin(5), &mut Io::new());
+        let io = recv_high_request_of_5(&mut state);
+
+        assert!(state.active_view.contains(&5), "{io:?}");
+    }
+
+    /// The list of left peers bounds the marks.
+    #[test]
+    fn a_left_peer_that_the_list_drops_keeps_no_join() {
+        let mut state = new_state();
+        leave_with_a_join_in_flight(&mut state);
+        let more = u32::try_from(state.config.passive_view_capacity).unwrap();
+        state.handle(InEvent::Leave((100..100 + more).collect()), &mut Io::new());
+
+        assert!(!state.wants_connection(&5));
+    }
+
     /// A peer that was evicted can ask with low priority, and the node can have room again.
     #[test]
     fn an_evicted_peer_with_a_free_slot_gets_an_answer_to_a_low_request() {
