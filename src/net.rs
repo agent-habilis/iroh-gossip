@@ -2388,6 +2388,20 @@ pub(crate) mod tests {
         Ok(ep)
     }
 
+    /// The next connection whose handshake ends well.
+    ///
+    /// Any endpoint of the network can dial the port of a test for another id. That handshake
+    /// fails, and it is not the subject of the test.
+    async fn next_connection(endpoint: &Endpoint) -> Option<Connection> {
+        while let Some(incoming) = endpoint.accept().await {
+            match incoming.await {
+                Ok(connection) => return Some(connection),
+                Err(err) => debug!("incoming connection failed: {err:#}"),
+            }
+        }
+        None
+    }
+
     async fn endpoint_loop(
         endpoint: Endpoint,
         gossip: Gossip,
@@ -2397,26 +2411,48 @@ pub(crate) mod tests {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                incoming = endpoint.accept() => match incoming {
+                connection = next_connection(&endpoint) => match connection {
                     None => break,
-                    Some(incoming) => {
-                        let connecting = match incoming.accept() {
-                            Ok(connecting) => connecting,
-                            Err(err) => {
-                                warn!("incoming connection failed: {err:#}");
-                                // we can carry on in these cases:
-                                // this can be caused by retransmitted datagrams
-                                continue;
-                            }
-                        };
-                        let connection = connecting
-                            .await
-                            .std_context("await incoming connection")?;
-                        gossip.handle_connection(connection).await?
-                    }
+                    Some(connection) => gossip.handle_connection(connection).await?,
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The accept loop of the tests goes on after a failed handshake of another endpoint.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failed_handshake_of_another_endpoint_does_not_end_the_accept_loop() -> Result {
+        let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
+        let (relay_map, _relay_url, _guard) = iroh::test_utils::run_relay_server().await.unwrap();
+        let ct = CancellationToken::new();
+        let (_gossip, ep, _ep_handle, _actor_handle) =
+            Gossip::t_new(rng, Default::default(), relay_map.clone(), &ct).await?;
+        let other = create_endpoint(rng, relay_map, None).await?;
+        let port = ep.bound_sockets()[0].port();
+        let at_the_port = |id| {
+            EndpointAddr::new(id).with_ip_addr(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                port,
+            )))
+        };
+
+        let wrong_id = SecretKey::from_bytes(&rng.random()).public();
+        let failed = other.connect(at_the_port(wrong_id), GOSSIP_ALPN).await;
+        let reason = failed
+            .std_context("connect")
+            .expect_err("nobody has this id");
+        let reason = format!("{reason:#}");
+        assert!(reason.contains("invalid peer certificate"), "{reason}");
+
+        timeout(
+            Duration::from_secs(10),
+            other.connect(at_the_port(ep.id()), GOSSIP_ALPN),
+        )
+        .await
+        .expect("the accept loop goes on")
+        .std_context("connect")?;
         Ok(())
     }
 
@@ -2846,10 +2882,8 @@ pub(crate) mod tests {
         // ep2 holds the connection open, so only the closed send channel can end
         // the send loop.
         let accept_task = task::spawn(async move {
-            if let Some(incoming) = ep2.accept().await {
-                if let Ok(conn) = incoming.await {
-                    conn.closed().await;
-                }
+            if let Some(conn) = next_connection(&ep2).await {
+                conn.closed().await;
             }
         });
 
@@ -3656,19 +3690,14 @@ pub(crate) mod tests {
         let ep2_handle = task::spawn(async move {
             let mut first = true;
             loop {
-                let incoming = tokio::select! {
+                let conn = tokio::select! {
                     biased;
                     _ = ct2.cancelled() => break,
-                    incoming = ep2_accept.accept() => match incoming {
+                    connection = next_connection(&ep2_accept) => match connection {
                         None => break,
-                        Some(incoming) => incoming,
+                        Some(connection) => connection,
                     },
                 };
-                let conn = incoming
-                    .accept()
-                    .std_context("accept incoming")?
-                    .await
-                    .std_context("await incoming connection")?;
                 if first {
                     first = false;
                     let mut stream = conn.accept_uni().await.std_context("accept uni")?;
@@ -4549,12 +4578,9 @@ pub(crate) mod tests {
         )));
         let accepting = peer.clone();
         let closer = spawn(async move {
-            let incoming = accepting.accept().await.expect("an incoming connection");
-            let conn = incoming
-                .accept()
-                .expect("accept the connection")
+            let conn = next_connection(&accepting)
                 .await
-                .expect("finish the handshake");
+                .expect("an incoming connection");
             if by_the_peer {
                 conn.close(7u32.into(), b"the peer closed it");
             }
