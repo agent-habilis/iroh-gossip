@@ -117,7 +117,7 @@ async fn a_quit_drops_the_queued_join_of_its_topic() -> Result {
     assert!(actor.state.dialer.is_dialing(peer), "the premise");
 
     actor.state.quit_queue.push_back(quit);
-    actor.process_quit_queue();
+    actor.process_quit_queue(Instant::now());
 
     let messages = queued_messages(&actor, peer).await;
     assert!(
@@ -144,7 +144,7 @@ async fn a_quit_keeps_the_disconnect_of_its_topic() -> Result {
     actor.handle_in_event(InEvent::RecvMessage(peer, join), now);
 
     actor.state.quit_queue.push_back(topic);
-    actor.process_quit_queue();
+    actor.process_quit_queue(Instant::now());
 
     let messages = queued_messages(&actor, peer).await;
     assert!(

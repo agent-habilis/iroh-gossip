@@ -271,7 +271,7 @@ impl Actor {
                 self.state
                     .quit_queue
                     .extend(self.state.topics.keys().copied());
-                self.process_quit_queue();
+                self.process_quit_queue(Instant::now());
                 debug!("all topics quit, stop gossip actor");
                 reply.send(()).ok();
                 false
@@ -378,7 +378,7 @@ impl Actor {
                 if let Some(handles) = self.state.topics.get_mut(&topic_id) {
                     if handles.is_empty() {
                         self.state.quit_queue.push_back(topic_id);
-                        self.process_quit_queue();
+                        self.process_quit_queue(Instant::now());
                     }
                 }
             }
@@ -425,7 +425,7 @@ impl Actor {
                     .expect("finished command receiver must have been registered");
                 if handles.is_empty() {
                     self.state.quit_queue.push_back(topic);
-                    self.process_quit_queue();
+                    self.process_quit_queue(Instant::now());
                 }
             }
         }
@@ -495,17 +495,8 @@ impl Actor {
     }
 
     fn log_failed_dial(&mut self, peer_id: EndpointId, err: &iroh::endpoint::ConnectError) {
-        let node_has_neighbor = self
-            .state
-            .topics
-            .keys()
-            .any(|topic| self.proto.neighbors(topic).next().is_some());
-        let level = self.state.dial_log.level(
-            peer_id,
-            DialFailure::of(err, &self.endpoint),
-            node_has_neighbor,
-            Instant::now(),
-        );
+        let failure = DialFailure::of(err, &self.endpoint);
+        let level = self.state.dial_log.level(peer_id, failure, Instant::now());
         match level {
             Level::Debug => debug!(peer = %peer_id.fmt_short(), "dial failed: {err}"),
             Level::Warn => warn!(peer = %peer_id.fmt_short(), "dial failed: {err:#}"),
@@ -646,7 +637,16 @@ impl Actor {
 
     fn handle_in_event(&mut self, event: InEvent, now: Instant) {
         self.handle_with_follow_ups(event, now);
-        self.process_quit_queue();
+        self.process_quit_queue(now);
+    }
+
+    /// Tells the dial log whether the node is alone. Each change of a topic or of a neighbor
+    /// ends in [`Self::process_quit_queue`], so this runs at its end.
+    fn note_alone(&mut self, now: Instant) {
+        let mut topics = self.state.topics.keys();
+        let alone = !self.state.topics.is_empty()
+            && !topics.any(|topic| self.proto.neighbors(topic).next().is_some());
+        self.state.dial_log.note_alone(alone, now);
     }
 
     /// Starts a dial of `peer`, if none runs. Each dial starts here or after
@@ -668,17 +668,15 @@ impl Actor {
         }
     }
 
-    fn process_quit_queue(&mut self) {
+    fn process_quit_queue(&mut self, now: Instant) {
         while let Some(topic_id) = self.state.quit_queue.pop_front() {
             self.drop_unsent_messages(topic_id);
-            self.handle_with_follow_ups(
-                InEvent::Command(topic_id, ProtoCommand::Quit),
-                Instant::now(),
-            );
+            self.handle_with_follow_ups(InEvent::Command(topic_id, ProtoCommand::Quit), now);
             if self.state.topics.remove(&topic_id).is_some() {
                 debug!(%topic_id, "no publisher or subscriber left, leave the topic");
             }
         }
+        self.note_alone(now);
     }
 
     /// Drops what `topic_id` queued for each peer that no connection writes to yet, as a `Join`

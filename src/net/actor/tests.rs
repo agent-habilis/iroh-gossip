@@ -28,6 +28,7 @@ use crate::{
         conn::{
             self, connection_loop, retire, task_output, RecvLoop, SendLoop, Streams, RETIRE_GRACE,
         },
+        dial_log::{DialFailure, Level},
         peers::{ConnId, Finished, PeerState, PEER_RETENTION},
         queue::{Pushed, QueueLease, SendQueue},
         subscriptions::{
@@ -544,4 +545,71 @@ async fn direct_endpoint(
     endpoint.address_lookup()?.add(lookup.clone());
     lookup.set_endpoint_info(endpoint.addr());
     Ok(endpoint)
+}
+
+/// The dial log learns from the actor that the node lost the swarm, from the join on, and again
+/// after the last neighbor goes.
+#[tokio::test]
+async fn the_dial_log_counts_the_time_alone_from_the_join_to_the_last_neighbor() -> Result {
+    let mut actor = t_actor().await?;
+    let peer = SecretKey::from_bytes(&[7; 32]).public();
+    let topic: TopicId = [1; 32].into();
+    let start = Instant::now();
+    let late = start + Duration::from_secs(61);
+    let timeout_at = |actor: &mut Actor, at| {
+        let log = &mut actor.state.dial_log;
+        log.level(peer, DialFailure::TimedOut, at)
+    };
+    assert_eq!(timeout_at(&mut actor, late), Level::Debug, "no topic");
+
+    // A topic with no subscriber is left at its first event.
+    actor.state.topics.insert(topic, TopicHandles::default());
+    let handles = actor.state.topics.get_mut(&topic).expect("inserted above");
+    handles.command_receivers += 1;
+    actor.handle_in_event(InEvent::Command(topic, ProtoCommand::Join(vec![])), start);
+    let early = start + Duration::from_secs(59);
+    assert_eq!(
+        timeout_at(&mut actor, early),
+        Level::Debug,
+        "alone for 59 s"
+    );
+    assert_eq!(timeout_at(&mut actor, late), Level::Warn, "alone for 61 s");
+
+    actor.handle_in_event(InEvent::RecvMessage(peer, join_message(topic, 0)), late);
+    let neighbors = actor.proto.neighbors(&topic).count();
+    assert_eq!(neighbors, 1, "the join makes the peer a neighbor");
+    let later = late + Duration::from_secs(61);
+    assert_eq!(timeout_at(&mut actor, later), Level::Debug, "a neighbor");
+
+    actor.handle_in_event(InEvent::PeerDisconnected(peer), later);
+    let lost_long = later + Duration::from_secs(61);
+    assert_eq!(
+        timeout_at(&mut actor, lost_long),
+        Level::Warn,
+        "alone again"
+    );
+
+    Ok(())
+}
+
+/// A topic with no subscriber left goes through the quit queue, not through an event. A node
+/// with no topic has nobody to miss.
+#[tokio::test]
+async fn the_dial_log_counts_no_time_alone_after_the_quit_queue() -> Result {
+    let mut actor = t_actor().await?;
+    let peer = SecretKey::from_bytes(&[7; 32]).public();
+    let topic: TopicId = [1; 32].into();
+    let start = Instant::now();
+    actor.state.topics.insert(topic, TopicHandles::default());
+    let handles = actor.state.topics.get_mut(&topic).expect("inserted above");
+    handles.command_receivers += 1;
+    actor.handle_in_event(InEvent::Command(topic, ProtoCommand::Join(vec![])), start);
+
+    actor.state.quit_queue.push_back(topic);
+    actor.process_quit_queue(start + Duration::from_secs(10));
+    assert!(actor.state.topics.is_empty(), "the topic is gone");
+    let log = &mut actor.state.dial_log;
+    let level = log.level(peer, DialFailure::TimedOut, start + Duration::from_secs(61));
+    assert_eq!(level, Level::Debug);
+    Ok(())
 }
