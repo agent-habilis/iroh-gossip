@@ -670,6 +670,7 @@ impl Actor {
 
     fn process_quit_queue(&mut self) {
         while let Some(topic_id) = self.state.quit_queue.pop_front() {
+            self.drop_unsent_messages(topic_id);
             self.handle_with_follow_ups(
                 InEvent::Command(topic_id, ProtoCommand::Quit),
                 Instant::now(),
@@ -677,6 +678,20 @@ impl Actor {
             if self.state.topics.remove(&topic_id).is_some() {
                 debug!(%topic_id, "no publisher or subscriber left, leave the topic");
             }
+        }
+    }
+
+    /// Drops what `topic_id` queued for each peer that no connection writes to yet, as a `Join`
+    /// that waits for the dial. A `Disconnect` stays: the peer may hold us from before.
+    fn drop_unsent_messages(&self, topic_id: TopicId) {
+        let peers = self.state.peers.values();
+        for peer in peers.filter(|peer| peer.writer.is_none()) {
+            peer.queue.drop_unsent(topic_id, |message| {
+                !matches!(
+                    message.message,
+                    proto::topic::Message::Swarm(hyparview::Message::Disconnect(_))
+                )
+            });
         }
     }
 

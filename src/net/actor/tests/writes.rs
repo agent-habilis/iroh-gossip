@@ -82,6 +82,84 @@ async fn slow_reader_keeps_the_connection() -> Result {
     Ok(())
 }
 
+/// The topics of the messages in the queue to `peer`, and whether each is a `Join`.
+async fn queued_messages(
+    actor: &Actor,
+    peer: EndpointId,
+) -> Vec<(TopicId, hyparview::Message<EndpointId>)> {
+    let queue = &actor.state.peers.get(&peer).expect("the peer").queue;
+    let mut reader = queue.try_reader().expect("no writer reads the queue");
+    let mut messages = Vec::new();
+    while !reader.is_empty() {
+        reader.wait_next().await;
+        if let queue::QueueItem::Message(item) = reader.current().expect("an item") {
+            if let TopicMessage::Swarm(message) = &item.message.message {
+                messages.push((item.message.topic, message.clone()));
+            }
+        }
+        reader.advance();
+    }
+    messages
+}
+
+/// A topic that quits while the dial of a peer runs sends that peer no `Join`.
+#[tokio::test]
+#[traced_test]
+async fn a_quit_drops_the_queued_join_of_its_topic() -> Result {
+    let mut actor = t_actor().await?;
+    let peer = SecretKey::generate().public();
+    let (quit, kept): (TopicId, TopicId) =
+        (blake3::hash(b"quit").into(), blake3::hash(b"kept").into());
+    for topic in [quit, kept] {
+        let join = ProtoCommand::Join(vec![peer]);
+        actor.handle_in_event(InEvent::Command(topic, join), Instant::now());
+    }
+    assert!(actor.state.dialer.is_dialing(peer), "the premise");
+
+    actor.state.quit_queue.push_back(quit);
+    actor.process_quit_queue();
+
+    let messages = queued_messages(&actor, peer).await;
+    assert!(
+        matches!(&messages[..], [(topic, hyparview::Message::Join(_))] if *topic == kept),
+        "{messages:?}"
+    );
+    Ok(())
+}
+
+/// The `Disconnect` of a quit stays queued, without the messages before it.
+#[tokio::test]
+#[traced_test]
+async fn a_quit_keeps_the_disconnect_of_its_topic() -> Result {
+    let mut actor = t_actor().await?;
+    let peer = SecretKey::generate().public();
+    let topic: TopicId = blake3::hash(b"quit").into();
+    let now = Instant::now();
+    actor.handle_in_event(InEvent::Command(topic, ProtoCommand::Join(vec![])), now);
+    let join = ProtoMessage {
+        topic,
+        message: TopicMessage::Swarm(hyparview::Message::Join(None)),
+    };
+    // The answer is a `Neighbor`, which waits for the dial.
+    actor.handle_in_event(InEvent::RecvMessage(peer, join), now);
+
+    actor.state.quit_queue.push_back(topic);
+    actor.process_quit_queue();
+
+    let messages = queued_messages(&actor, peer).await;
+    assert!(
+        matches!(
+            &messages[..],
+            [
+                (_, hyparview::Message::ShuffleReply(_)),
+                (_, hyparview::Message::Disconnect(_))
+            ]
+        ),
+        "{messages:?}"
+    );
+    Ok(())
+}
+
 /// A peer at its stream limit loses the connection after the open timeout.
 ///
 /// It accepts no stream, so no stream of ours ends, and the peer never

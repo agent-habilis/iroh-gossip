@@ -316,6 +316,29 @@ impl SendQueue {
         debug_assert!(sent.is_ok(), "the queue keeps its reader");
     }
 
+    /// Drops the queued messages of `topic` that `drop` picks, and keeps the others in order.
+    ///
+    /// It does nothing while a writer reads the queue: what that one can send stays.
+    pub(super) fn drop_unsent(&self, topic: TopicId, drop: impl Fn(&ProtoMessage) -> bool) {
+        let Ok(mut reader) = self.reader.try_lock() else {
+            return;
+        };
+        let unsent = |item: &QueueItem| match item {
+            QueueItem::Message(item) => item.message.topic == topic && drop(&item.message),
+            QueueItem::Finish(_) => false,
+        };
+        // A stopped writer leaves its message here, before the ones in the channel.
+        if reader.unfinished.as_ref().is_some_and(unsent) {
+            reader.unfinished = None;
+        }
+        // Take them all first, so that the loop does not meet what it puts back.
+        let queued: Vec<_> = std::iter::from_fn(|| reader.rx.try_recv().ok()).collect();
+        for item in queued.into_iter().filter(|item| !unsent(item)) {
+            let sent = self.tx.send(item);
+            debug_assert!(sent.is_ok(), "the queue keeps its reader");
+        }
+    }
+
     /// Returns whether data fills at least half of its section.
     pub(super) fn is_busy(&self) -> bool {
         let data = &self.capacity.data;
