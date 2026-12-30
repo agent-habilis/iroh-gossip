@@ -53,4 +53,5 @@ jobs:
       run: |
         gh release create "$RELEASE_VERSION" \
           --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
           --title "$RELEASE_VERSION"
