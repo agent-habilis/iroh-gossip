@@ -51,8 +51,9 @@ async fn slow_reader_keeps_the_connection() -> Result {
     let pair = TestPair::new(1).await?;
     let (conn, peer_conn) = pair.connect().await?;
     let topic: TopicId = blake3::hash(b"slow").into();
-    // At 64 KiB per 300 ms, the frame takes about 6.5 s, over the write timeout.
-    let (count, len) = (1, 1_400_000);
+    // At most 64 KiB per 300 ms, the reader needs over 14 s. The sender buffers about
+    // 1.25 MB ahead of it, so its write of the frame takes over 8 s, over the write timeout.
+    let (count, len) = (1, 3_000_000);
     let queue_lease = queue_payloads(topic, count, len);
     let send_loop = SendLoop::new(conn, queue_lease, 4 << 20, unset_streams(), Vec::new());
     let send = AbortOnDropHandle::new(spawn(async move { send_loop.run().await }));
