@@ -914,6 +914,10 @@ fn plumtree_delivery_holds_under_a_constant_failure_rate() {
     let peers = swarm_size(400);
     const ROUNDS: usize = 100;
     let per_round = peers / 200;
+    assert!(
+        per_round > 0,
+        "this test fails 1 of 200 peers per round: PAPER_PEERS must be at least 200, not {peers}"
+    );
 
     for seed in seeds() {
         let mut sim = swarm(peers, seed);
