@@ -1816,14 +1816,11 @@ mod tests {
         assert_eq!(state.peer_data.get(&1), Some(&PeerData::new(vec![1])));
     }
 
-    #[cfg(feature = "net")]
     #[test]
-    fn another_peer_fills_own_data_that_has_no_address() {
-        use crate::net::address_lookup::{encode_peer_data, AddrInfo};
-
+    fn another_peer_fills_own_data_that_is_empty() {
         let mut state = new_state();
         let mut io = Io::new();
-        let join = Message::Join(Some(encode_peer_data(&AddrInfo::default())));
+        let join = Message::Join(Some(PeerData::default()));
         state.handle(InEvent::RecvMessage(1, join), &mut io);
         let data = PeerData::new(vec![1]);
         let walk = Message::test_forward_join(1, data.clone());

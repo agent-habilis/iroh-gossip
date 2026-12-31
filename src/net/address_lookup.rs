@@ -113,9 +113,10 @@ impl GossipAddressLookup {
         self.insert(endpoint_info.into(), false);
     }
 
-    /// Data with no address changes nothing, so the address that is stored stays until it expires.
     /// Keeps at most [`MAX_ENDPOINTS`] entries. When full, the oldest entry that another peer
     /// passed on goes first, and such data never pushes out what an endpoint sent itself.
+    /// Data with no address changes nothing, so the address that is stored stays until it expires,
+    /// and a repeat of it renews it.
     fn insert(&self, EndpointInfo { endpoint_id, data }: EndpointInfo, from_itself: bool) {
         let relay = data.relay_urls().next().cloned().map(TransportAddr::Relay);
         let ips = addrs_to_keep(data.ip_addrs().copied());
@@ -213,7 +214,7 @@ impl AddressLookup for GossipAddressLookup {
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct AddrInfo {
+pub(super) struct AddrInfo {
     pub(super) relay_url: Option<RelayUrl>,
     pub(super) direct_addresses: BTreeSet<SocketAddr>,
 }
@@ -228,7 +229,7 @@ impl From<EndpointAddr> for AddrInfo {
 }
 
 /// An info with no address gives empty data, which no layer stores.
-pub(crate) fn encode_peer_data(info: &AddrInfo) -> PeerData {
+pub(super) fn encode_peer_data(info: &AddrInfo) -> PeerData {
     if info.relay_url.is_none() && info.direct_addresses.is_empty() {
         return PeerData::default();
     }
