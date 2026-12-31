@@ -225,7 +225,7 @@ async fn a_sender_follows_the_room_of_its_topic() -> Result {
         Gossip::t_new(rng, Default::default(), relay_map, &cancel).await?;
     let topic = gossip.subscribe([1; 32].into(), vec![]).await?;
     let (sender, _receiver) = topic.split();
-    let mut room = sender.room();
+    let mut room = sender.send_room();
     assert_eq!(room.current(), SendRoom::default());
 
     sender.broadcast(Bytes::from_static(b"alone")).await?;

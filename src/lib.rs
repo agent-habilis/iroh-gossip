@@ -34,7 +34,10 @@ pub use self::proto::{
 };
 #[cfg(feature = "net")]
 pub use self::{
-    api::{DeliveryScope, Event, GossipReceiver, GossipSender, GossipTopic, JoinOptions, Message},
+    api::{
+        DeliveryScope, Event, GossipReceiver, GossipSender, GossipTopic, JoinOptions, Message,
+        SendRoom, SendRoomWatch,
+    },
     error::Error,
     net::{Builder, Gossip, QueueOptions, ALPN},
 };

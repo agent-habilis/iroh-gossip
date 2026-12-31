@@ -24,22 +24,26 @@ const TOPIC_EVENTS_DEFAULT_CAP: usize = 2048;
 /// describes, it goes out, and a full queue drops it. A sender that has much to send can
 /// wait for room between its broadcasts, and so go at the pace of its slowest peer.
 ///
-/// Read it with [`GossipSender::room`].
+/// Read it with [`GossipSender::send_room`] or [`GossipTopic::send_room`].
+///
+/// A second subscription of a topic that the node has gets [`Self::admitted`] as it is, not 0.
+/// So read it once, before the first broadcast, as the base of your count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendRoom {
     /// Whether no eager peer that counts has a busy send queue. Stalled peers do not count.
     /// It is `true` while the topic has no eager peer.
     pub has_room: bool,
-    /// The eager peers that do not count: their queue has been busy for 10 s and less than
-    /// 256 KiB left it in that time. They stay connected and get each broadcast as before. A
+    /// The eager peers that do not count: their queue stayed busy for a while, and too little
+    /// of it was written in that time. They stay connected and get each broadcast as before. A
     /// peer leaves the list when its queue is not busy.
     pub stalled: Vec<EndpointId>,
     /// The broadcasts of this node in the topic that the node handled so far, of
-    /// [`GossipSender::broadcast`] and [`GossipSender::broadcast_neighbors`], from all senders
-    /// of the topic. [`Self::has_room`] is as of after the last of them. So a sender that
-    /// counts `n` broadcasts of its own waits until this is at least `n` before it trusts
-    /// `has_room`. It starts at 0 when the node joins the topic.
+    /// [`GossipSender::broadcast`] and [`GossipSender::broadcast_neighbors`].
+    /// [`Self::has_room`] is as of after the last of them. It counts all local senders of the
+    /// topic together, so compare it with what all of them sent: with `n` broadcasts of theirs
+    /// after the base, trust `has_room` once this is at least the base plus `n`. It starts at 0
+    /// when the node joins the topic.
     pub admitted: u64,
 }
 
@@ -53,11 +57,14 @@ impl Default for SendRoom {
     }
 }
 
-/// Follows the [`SendRoom`] of a topic, see [`GossipSender::room`].
+/// Follows the [`SendRoom`] of a topic, see [`GossipSender::send_room`].
+///
+/// Once the watch is closed, [`Self::current`] still returns the last value. Take a new watch
+/// from the sender of a new subscription.
 #[derive(Debug, Clone)]
-pub struct RoomWatch(watch::Receiver<SendRoom>);
+pub struct SendRoomWatch(watch::Receiver<SendRoom>);
 
-impl RoomWatch {
+impl SendRoomWatch {
     /// Returns the room now, and marks it as seen for [`Self::changed`].
     pub fn current(&mut self) -> SendRoom {
         self.0.borrow_and_update().clone()
@@ -113,8 +120,8 @@ impl GossipSender {
     }
 
     /// Returns a watch of the room for the next broadcast of the topic.
-    pub fn room(&self) -> RoomWatch {
-        RoomWatch(self.room.clone())
+    pub fn send_room(&self) -> SendRoomWatch {
+        SendRoomWatch(self.room.clone())
     }
 
     /// Returns the largest message content that [`Self::broadcast`] takes.
@@ -276,6 +283,12 @@ impl GossipTopic {
     /// See [`GossipSender::max_content_size`].
     pub fn max_content_size(&self) -> usize {
         self.sender.max_content_size()
+    }
+
+    /// Returns a watch of the room for the next broadcast of the topic, see
+    /// [`GossipSender::send_room`].
+    pub fn send_room(&self) -> SendRoomWatch {
+        self.sender.send_room()
     }
 
     /// Splits `self` into [`GossipSender`] and [`GossipReceiver`] parts.
