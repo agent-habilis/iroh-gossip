@@ -11,20 +11,82 @@ use iroh_base::EndpointId;
 use n0_error::e;
 use n0_future::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{proto, Error};
 
 /// Default channel capacity for topic subscription channels (one per topic)
 const TOPIC_EVENTS_DEFAULT_CAP: usize = 2048;
 
+/// The room for the next broadcast of a topic, at the peers that get it first.
+///
+/// A broadcast that finds no room is not refused: after the wait that [`GossipSender`]
+/// describes, it goes out, and a full queue drops it. A sender that has much to send can
+/// wait for room between its broadcasts, and so go at the pace of its slowest peer.
+///
+/// Read it with [`GossipSender::send_room`] or [`GossipTopic::send_room`].
+///
+/// A second subscription of a topic that the node has gets [`Self::admitted`] as it is, not 0.
+/// So read it once, before the first broadcast, as the base of your count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SendRoom {
+    /// Whether no eager peer that counts has a busy send queue. Stalled peers do not count.
+    /// It is `true` while the topic has no eager peer.
+    pub has_room: bool,
+    /// The eager peers that do not count: their queue stayed busy for a while, and too little
+    /// of it was written in that time. They stay connected and get each broadcast as before. A
+    /// peer leaves the list when its queue is not busy.
+    pub stalled: Vec<EndpointId>,
+    /// The broadcasts of this node in the topic that the node handled so far, of
+    /// [`GossipSender::broadcast`] and [`GossipSender::broadcast_neighbors`].
+    /// [`Self::has_room`] is as of after the last of them. It counts all local senders of the
+    /// topic together, so compare it with what all of them sent: with `n` broadcasts of theirs
+    /// after the base, trust `has_room` once this is at least the base plus `n`. It starts at 0
+    /// when the node joins the topic.
+    pub admitted: u64,
+}
+
+impl Default for SendRoom {
+    fn default() -> Self {
+        Self {
+            has_room: true,
+            stalled: Vec::new(),
+            admitted: 0,
+        }
+    }
+}
+
+/// Follows the [`SendRoom`] of a topic, see [`GossipSender::send_room`].
+///
+/// Once the watch is closed, [`Self::current`] still returns the last value. Take a new watch
+/// from the sender of a new subscription.
+#[derive(Debug, Clone)]
+pub struct SendRoomWatch(watch::Receiver<SendRoom>);
+
+impl SendRoomWatch {
+    /// Returns the room now, and marks it as seen for [`Self::changed`].
+    pub fn current(&mut self) -> SendRoom {
+        self.0.borrow_and_update().clone()
+    }
+
+    /// Waits until the room is not the one that [`Self::current`] returned last.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] once the node left the topic or the gossip actor stopped.
+    pub async fn changed(&mut self) -> Result<(), Error> {
+        self.0.changed().await.map_err(|_| e!(Error::Closed))
+    }
+}
+
 /// Sender for a gossip topic.
 ///
 /// Each broadcast is checked before the protocol processes it. When the data
-/// sections of all eager-peer send queues are half full, it waits for pressure
-/// to ease, up to 100 ms. Commands behind it in the same subscription keep their
-/// order and wait with it, including joins and the leave when its last handle drops.
-/// Other subscriptions continue independently.
+/// sections of the send queues of all eager peers that are not stalled are half
+/// full, it waits for pressure to ease, up to 100 ms. Commands behind it in the
+/// same subscription keep their order and wait with it, including joins and the
+/// leave when its last handle drops. Other subscriptions continue independently.
 ///
 /// Sending a command waits for space in the subscription's command channel.
 /// The 100 ms limit bounds one broadcast's admission wait, not this API call,
@@ -39,15 +101,27 @@ pub struct GossipSender {
     max_content: usize,
     /// Whether the topic is lazy-only: it takes no broadcast.
     lazy_only: bool,
+    room: watch::Receiver<SendRoom>,
 }
 
 impl GossipSender {
-    pub(crate) fn new(sender: mpsc::Sender<Command>, max_content: usize, lazy_only: bool) -> Self {
+    pub(crate) fn new(
+        sender: mpsc::Sender<Command>,
+        max_content: usize,
+        lazy_only: bool,
+        room: watch::Receiver<SendRoom>,
+    ) -> Self {
         Self {
             sender,
             max_content,
             lazy_only,
+            room,
         }
+    }
+
+    /// Returns a watch of the room for the next broadcast of the topic.
+    pub fn send_room(&self) -> SendRoomWatch {
+        SendRoomWatch(self.room.clone())
     }
 
     /// Returns the largest message content that [`Self::broadcast`] takes.
@@ -195,8 +269,9 @@ impl GossipTopic {
         receiver: mpsc::Receiver<Event>,
         max_content: usize,
         lazy_only: bool,
+        room: watch::Receiver<SendRoom>,
     ) -> Self {
-        let sender = GossipSender::new(sender, max_content, lazy_only);
+        let sender = GossipSender::new(sender, max_content, lazy_only, room);
         Self {
             sender,
             receiver: GossipReceiver::new(receiver),
@@ -208,6 +283,12 @@ impl GossipTopic {
     /// See [`GossipSender::max_content_size`].
     pub fn max_content_size(&self) -> usize {
         self.sender.max_content_size()
+    }
+
+    /// Returns a watch of the room for the next broadcast of the topic, see
+    /// [`GossipSender::send_room`].
+    pub fn send_room(&self) -> SendRoomWatch {
+        self.sender.send_room()
     }
 
     /// Splits `self` into [`GossipSender`] and [`GossipReceiver`] parts.

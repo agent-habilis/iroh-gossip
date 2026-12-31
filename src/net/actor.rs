@@ -29,12 +29,12 @@ use super::{
     queue::{self, Pushed},
     subscriptions::{
         all_eager_peers_busy, topic_subscriber_loop, SubscriptionCommands, TopicHandles,
-        TOPIC_EVENT_CAP,
+        BROADCAST_RECHECK_INTERVAL, STALLED_RECHECK_INTERVAL, TOPIC_EVENT_CAP,
     },
     InEvent, Join, ProtoCommand, ProtoEvent, ProtoMessage, QueueOptions, Timer, ToActor, ALPN,
 };
 use crate::{
-    api::Command,
+    api::{Command, SendRoom},
     error::Error,
     metrics::Metrics,
     proto::{self, hyparview, state::MessageKind, util::TimerMap, PeerData, Scope, TopicId, IO},
@@ -165,6 +165,8 @@ struct ActorState {
     metrics: Arc<Metrics>,
     /// The peers that overflowed in the current call of [`Actor::run_proto`].
     overflowed_peers: Vec<EndpointId>,
+    /// How soon [`Actor::update_room`] must run again if no event comes.
+    room_recheck: Option<Duration>,
 }
 
 impl ActorState {
@@ -225,6 +227,7 @@ impl Actor {
             address_lookup,
             metrics: metrics.clone(),
             overflowed_peers: Vec::new(),
+            room_recheck: None,
         };
 
         let actor = Actor {
@@ -323,6 +326,13 @@ impl Actor {
             }), if !self.command_rx.is_empty() => {
                 self.on_command(topic, command);
             },
+            // A writer task makes room, and no event tells us.
+            _ = async {
+                match self.state.room_recheck {
+                    Some(after) => time::sleep(after).await,
+                    None => std::future::pending().await,
+                }
+            } => {},
             _ = self.peer_cleanup.tick(), if !self.state.peers.is_empty() => {
                 self.forget_peers(Instant::now());
             },
@@ -384,6 +394,8 @@ impl Actor {
             }
         }
 
+        // After what the event pushed, released or changed.
+        self.update_room(Instant::now());
         true
     }
 
@@ -416,7 +428,13 @@ impl Actor {
                     Command::NeighborPeers(peers) => ProtoCommand::Neighbor(peers),
                     Command::UncountedPeers(peers) => ProtoCommand::UncountedPeers(peers),
                 };
+                let is_broadcast = matches!(command, ProtoCommand::Broadcast(..));
                 self.handle_in_event(proto::InEvent::Command(topic, command), Instant::now());
+                if is_broadcast {
+                    if let Some(handles) = self.state.topics.get_mut(&topic) {
+                        handles.admitted += 1;
+                    }
+                }
             }
             None => {
                 handles.command_receivers = handles
@@ -598,8 +616,10 @@ impl Actor {
         } = join;
         let TopicHandles {
             neighbors,
+            room,
             events,
             command_receivers,
+            ..
         } =
             self.state.topics.entry(topic_id).or_insert_with(|| {
                 TopicHandles::with_event_capacity(self.state.topic_event_capacity)
@@ -623,6 +643,7 @@ impl Actor {
             .spawn(forwarder.instrument(tracing::Span::current()));
         self.command_rx.insert(topic_id, commands_rx);
         *command_receivers += 1;
+        let room = room.subscribe();
 
         let bootstrap = bootstrap.into_iter().collect();
         let join = if lazy_only {
@@ -632,7 +653,7 @@ impl Actor {
         };
         self.handle_in_event(InEvent::Command(topic_id, join), now);
         // The caller may be gone already.
-        registered.send(Ok(())).ok();
+        registered.send(Ok(room)).ok();
     }
 
     fn handle_in_event(&mut self, event: InEvent, now: Instant) {
@@ -764,6 +785,49 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Publishes the [`SendRoom`] of each topic.
+    fn update_room(&mut self, now: Instant) {
+        for peer in self.state.peers.values_mut() {
+            let (busy, left) = (peer.queue.is_busy(), peer.queue.left_bytes());
+            peer.stall.observe(now, busy, left);
+        }
+        let mut recheck = None;
+        for (topic, handles) in &self.state.topics {
+            let mut has_room = true;
+            let mut stalled = Vec::new();
+            for id in self.proto.eager_peers(topic) {
+                let Some(peer) = self.state.peers.get(id) else {
+                    continue;
+                };
+                if peer.stall.is_stalled() {
+                    stalled.push(*id);
+                } else if peer.queue.is_busy() {
+                    has_room = false;
+                }
+            }
+            // A sender waits for room, so look soon. A stalled peer only leaves a list.
+            let after = if !has_room {
+                Some(BROADCAST_RECHECK_INTERVAL)
+            } else if !stalled.is_empty() {
+                Some(STALLED_RECHECK_INTERVAL)
+            } else {
+                None
+            };
+            recheck = recheck.into_iter().chain(after).min();
+            let room = SendRoom {
+                has_room,
+                stalled,
+                admitted: handles.admitted,
+            };
+            handles.room.send_if_modified(|old| {
+                let changed = *old != room;
+                *old = room;
+                changed
+            });
+        }
+        self.state.room_recheck = recheck;
     }
 
     #[cfg(test)]

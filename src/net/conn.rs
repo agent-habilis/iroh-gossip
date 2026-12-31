@@ -638,20 +638,24 @@ impl SendLoop {
                     revoked.cancelled().await;
                     n0_future::time::sleep(HANDOVER_LIMIT).await;
                 };
-                tokio::select! {
+                let written = tokio::select! {
                     biased;
                     res = self.send(item) => res?,
                     _ = handover => {
                         warn!("the replaced connection did not finish its message in time, hand it over");
                         break;
                     }
-                }
+                };
                 // A topic that we just left needs no stream.
                 if item.message.message.is_disconnect() {
                     self.initial_topics
                         .retain(|topic| *topic != item.message.topic);
                 }
-                queue.advance();
+                if written {
+                    queue.written();
+                } else {
+                    queue.advance();
+                }
             }
         }
         self.streams.clear();
@@ -667,14 +671,15 @@ impl SendLoop {
 
     /// Writes a message on the stream of its topic, and finishes the stream after a `Disconnect`.
     ///
-    /// If the write fails because the peer stopped the stream, the message is lost.
+    /// Returns whether the message was written. If the write fails because the peer
+    /// stopped the stream, or the message is too large, the message is lost.
     /// Returns the error only if the connection is gone, or if the write made no
     /// progress in time, which closes the connection.
     ///
     /// ## Cancellation safety
     ///
     /// This function is not cancellation-safe.
-    async fn send(&mut self, item: &QueuedMessage) -> Result<(), WriteError> {
+    async fn send(&mut self, item: &QueuedMessage) -> Result<bool, WriteError> {
         let ProtoMessage { topic, message } = &item.message;
         let open = self
             .streams
@@ -696,17 +701,17 @@ impl SendLoop {
                     // Dropping a stream finishes it.
                     self.streams.remove(topic);
                 }
-                Ok(())
+                Ok(true)
             }
             // Refused before any byte went out, so the stream is intact.
             Err(WriteError::TooLarge { .. }) => {
                 warn!(max = self.max_message_size, "message too large, dropped");
-                Ok(())
+                Ok(false)
             }
             Err(err) => {
                 self.handle_error(*topic, err)?;
                 self.streams.remove(topic);
-                Ok(())
+                Ok(false)
             }
         }
     }

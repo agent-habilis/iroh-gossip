@@ -111,6 +111,8 @@ struct Capacity {
     total: Limit,
     data: Limit,
     announcements: Limit,
+    /// See [`SendQueue::left_bytes`].
+    left: AtomicUsize,
 }
 
 impl Capacity {
@@ -243,7 +245,8 @@ impl Drop for Reservation {
 /// - Busy queues to all eager peers may mean that our uplink is the limit.
 ///   They may also mean that all eager peers are slow,
 ///   or that relayed traffic and other topics fill the queues. A waiting
-///   broadcast passes after [`BROADCAST_WAIT_LIMIT`] in any case.
+///   broadcast passes after [`BROADCAST_WAIT_LIMIT`] in any case. A stalled
+///   peer counts in none of this.
 /// - Repair is capped, at 256 ids per peer, 4096 per topic, and 64 per peer
 ///   and second. It works only while the message is cached, and never for
 ///   neighbor scope.
@@ -271,6 +274,7 @@ impl SendQueue {
             total: Limit::new(size),
             data: Limit::new(size / 4 * 3),
             announcements: Limit::new(size / 8),
+            left: AtomicUsize::new(0),
         });
         let reader = QueueReader {
             rx,
@@ -359,6 +363,14 @@ impl SendQueue {
     /// Opens the queue when a topic sends to the peer again.
     pub(super) fn open(&self) {
         set_if_changed(&self.closed, false);
+    }
+
+    /// Returns the bytes of the messages that the writer wrote. A message that it gave up does
+    /// not count: the peer did not take it.
+    ///
+    /// The count wraps, so compare 2 of them with `wrapping_sub`.
+    pub(super) fn left_bytes(&self) -> usize {
+        self.capacity.left.load(Ordering::Relaxed)
     }
 
     /// Returns whether the queue holds no messages.
@@ -489,7 +501,18 @@ impl QueueReader {
         }
     }
 
-    /// Ends the current message, written or dropped, which releases its reservation.
+    /// Ends the current message, which was written: its bytes count as
+    /// [`SendQueue::left_bytes`].
+    pub(super) fn written(&mut self) {
+        if let Some(QueueItem::Message(message)) = &self.unfinished {
+            let reservation = &message.reservation;
+            let size = Reservation::size_of(reservation.encoded_len);
+            reservation.capacity.left.fetch_add(size, Ordering::Relaxed);
+        }
+        self.advance();
+    }
+
+    /// Ends the current message, written or given up, which releases its reservation.
     pub(super) fn advance(&mut self) {
         self.unfinished = None;
     }
@@ -640,6 +663,33 @@ mod tests {
         assert_eq!(used(&queue), (one, one));
         drop(in_writing);
         assert_eq!(used(&queue), (0, 0));
+    }
+
+    /// Only what the writer ends counts as gone: not what waits, and not what a topic drops.
+    #[test]
+    fn the_bytes_that_left_are_the_ones_the_writer_ended() {
+        let queue = SendQueue::new(MIN_QUEUE_SIZE);
+        let first = data(10);
+        let topic = first.topic;
+        for message in [first.clone(), data(20), data(30)] {
+            assert!(matches!(queue.send(message), Pushed::Queued));
+        }
+        queue.finish_stream(topic);
+        let mut reader = queue.try_reader().unwrap();
+        reader.unfinished = reader.rx.try_recv().ok();
+        assert_eq!(queue.left_bytes(), 0, "a message that is still written");
+        reader.written();
+        assert_eq!(queue.left_bytes(), size(&first));
+        reader.unfinished = reader.rx.try_recv().ok();
+        reader.advance();
+        assert_eq!(
+            queue.left_bytes(),
+            size(&first),
+            "a message that the writer gave up"
+        );
+        drop(reader);
+        queue.drop_unsent(topic, |_| true);
+        assert_eq!(queue.left_bytes(), size(&first), "a dropped message");
     }
 
     /// Messages are still returned when the queue is closed, and the reader sees it close and open.
