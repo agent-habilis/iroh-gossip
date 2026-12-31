@@ -288,8 +288,9 @@ impl Builder {
 ///   neighbors.
 /// - Once the queues to all peers that a topic pushes to are half full of data,
 ///   [`GossipSender::broadcast`] on that topic waits for room, up to 100 ms
-///   per message. Relayed traffic and other topics fill the same queues, so
-///   this slows a publisher that sends little as well.
+///   per message. A stalled peer, see [`SendRoom::stalled`], does not count, so
+///   nothing waits for one. Relayed traffic and other topics fill the same
+///   queues, so this slows a publisher that sends little as well.
 ///
 /// Independent of the size:
 ///

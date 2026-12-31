@@ -150,6 +150,55 @@ async fn a_peer_that_leaves_while_it_blocks_gives_room() -> Result {
     Ok(())
 }
 
+/// Whether a broadcast of `topic` passes the admission with no wait.
+async fn admitted_at_once(actor: &Actor, topic: TopicId) -> bool {
+    let mut commands = SubscriptionCommands::default();
+    let broadcast = Command::Broadcast(Bytes::from_static(b"next"));
+    commands.insert(topic, commands_of(vec![broadcast]));
+    let next = commands.next(|topic| all_eager_peers_busy(&actor.proto, &actor.state.peers, topic));
+    // One poll and no clock: a held broadcast is pending, whatever the load of the machine.
+    n0_future::future::poll_once(next).await.is_some()
+}
+
+/// Fills the queue of `peer`, and lets it take nothing until it counts as stalled.
+fn stall(actor: &mut Actor, topic: TopicId, peer: EndpointId) {
+    let start = Instant::now();
+    fill(actor, topic, peer);
+    actor.update_room(start);
+    actor.update_room(start + STALL_AFTER);
+    assert_eq!(room(actor, topic).stalled, [peer]);
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_broadcast_does_not_wait_for_a_stalled_only_eager_peer() -> Result {
+    let (mut actor, topic, [held]) = t_room::<1>().await?;
+    fill(&actor, topic, held);
+    assert!(!admitted_at_once(&actor, topic).await, "busy, not stalled");
+    stall(&mut actor, topic, held);
+    assert!(admitted_at_once(&actor, topic).await);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_broadcast_waits_for_a_busy_peer_beside_a_stalled_one() -> Result {
+    let (mut actor, topic, [held, busy]) = t_room::<2>().await?;
+    stall(&mut actor, topic, held);
+    fill(&actor, topic, busy);
+    assert!(!admitted_at_once(&actor, topic).await);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+async fn a_broadcast_goes_to_a_peer_with_room_beside_a_stalled_one() -> Result {
+    let (mut actor, topic, [held, _reading]) = t_room::<2>().await?;
+    stall(&mut actor, topic, held);
+    assert!(admitted_at_once(&actor, topic).await);
+    Ok(())
+}
+
 /// Runs the loop of the actor until `done` holds.
 async fn run_until(actor: &mut Actor, done: impl Fn(&Actor) -> bool) -> bool {
     // A closed channel of the handle stops the actor.

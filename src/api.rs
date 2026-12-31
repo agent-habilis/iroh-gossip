@@ -83,10 +83,10 @@ impl SendRoomWatch {
 /// Sender for a gossip topic.
 ///
 /// Each broadcast is checked before the protocol processes it. When the data
-/// sections of all eager-peer send queues are half full, it waits for pressure
-/// to ease, up to 100 ms. Commands behind it in the same subscription keep their
-/// order and wait with it, including joins and the leave when its last handle drops.
-/// Other subscriptions continue independently.
+/// sections of the send queues of all eager peers that are not stalled are half
+/// full, it waits for pressure to ease, up to 100 ms. Commands behind it in the
+/// same subscription keep their order and wait with it, including joins and the
+/// leave when its last handle drops. Other subscriptions continue independently.
 ///
 /// Sending a command waits for space in the subscription's command channel.
 /// The 100 ms limit bounds one broadcast's admission wait, not this API call,

@@ -74,19 +74,23 @@ impl TopicHandles {
     }
 }
 
-/// Returns whether all eager targets have busy data queues.
+/// Returns whether all eager targets that are not stalled have busy data queues.
 ///
-/// No targets, or one target with room, lets a local broadcast proceed. The
-/// receiver calls this before admitting a broadcast and when retrying one.
+/// No such targets, or one of them with room, lets a local broadcast proceed. A stalled
+/// target takes too little to be worth a wait, so it counts neither way. The receiver
+/// calls this before admitting a broadcast and when retrying one.
 /// Pressure can come from local publications, relayed traffic, or slow receivers.
 pub(super) fn all_eager_peers_busy(
     state: &proto::State<PublicKey, StdRng>,
     peers: &HashMap<EndpointId, PeerState>,
     topic: TopicId,
 ) -> bool {
-    let mut eager_peers = state.eager_peers(&topic).peekable();
-    eager_peers.peek().is_some()
-        && eager_peers.all(|peer| peers.get(peer).is_some_and(|peer| peer.queue.is_busy()))
+    let mut counted = state
+        .eager_peers(&topic)
+        .map(|peer| peers.get(peer))
+        .filter(|peer| !peer.is_some_and(|peer| peer.stall.is_stalled()))
+        .peekable();
+    counted.peek().is_some() && counted.all(|peer| peer.is_some_and(|peer| peer.queue.is_busy()))
 }
 
 impl TopicHandles {
