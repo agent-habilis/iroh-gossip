@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod actor;
-mod address_lookup;
+pub(crate) mod address_lookup;
 mod conn;
 mod dial_log;
 mod dialer;

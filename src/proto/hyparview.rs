@@ -1038,7 +1038,8 @@ where
         if peer_info.id == self.me {
             return;
         }
-        let Some(data) = peer_info.data else {
+        // Empty data is no data, also from the peer itself: it has no address to tell yet.
+        let Some(data) = peer_info.data.filter(|data| !data.as_bytes().is_empty()) else {
             return;
         };
         // Data that another peer passes on only fills a gap: only the peer itself changes it.
@@ -1048,12 +1049,10 @@ where
         let stored = self.peer_data.get(&peer_info.id);
         let is_new = stored.is_none();
         let is_same = stored == Some(&data);
-        if !from_itself && !is_same && (!is_new || data.as_bytes().is_empty()) {
+        if !from_itself && !is_same && !is_new {
             return;
         }
-        if !data.as_bytes().is_empty() {
-            io.peer_data(peer_info.id, data.clone());
-        }
+        io.peer_data(peer_info.id, data.clone());
         if from_itself || !is_new || self.peer_data.len() < MAX_PEER_DATA {
             self.peer_data.insert(peer_info.id, data);
         }
@@ -1815,6 +1814,34 @@ mod tests {
         state.handle(InEvent::RecvMessage(2, walk(1)), &mut io);
         state.handle(InEvent::RecvMessage(3, walk(2)), &mut io);
         assert_eq!(state.peer_data.get(&1), Some(&PeerData::new(vec![1])));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn another_peer_fills_own_data_that_has_no_address() {
+        use crate::net::address_lookup::{encode_peer_data, AddrInfo};
+
+        let mut state = new_state();
+        let mut io = Io::new();
+        let join = Message::Join(Some(encode_peer_data(&AddrInfo::default())));
+        state.handle(InEvent::RecvMessage(1, join), &mut io);
+        let data = PeerData::new(vec![1]);
+        let walk = Message::test_forward_join(1, data.clone());
+        state.handle(InEvent::RecvMessage(2, walk), &mut io);
+        assert_eq!(state.peer_data.get(&1), Some(&data));
+    }
+
+    #[test]
+    fn own_data_wins_over_the_data_from_another_peer() {
+        let mut state = new_state();
+        let mut io = Io::new();
+        let walk = |byte| Message::test_forward_join(1, PeerData::new(vec![byte]));
+        let own = Some(PeerData::new(vec![1]));
+        state.handle(InEvent::RecvMessage(2, walk(2)), &mut io);
+        state.handle(InEvent::RecvMessage(1, Message::Join(own.clone())), &mut io);
+        assert_eq!(state.peer_data.get(&1), own.as_ref(), "own after other");
+        state.handle(InEvent::RecvMessage(3, walk(3)), &mut io);
+        assert_eq!(state.peer_data.get(&1), own.as_ref(), "other after own");
     }
 
     /// The address lookup of the application keeps an address for a time after it last heard of

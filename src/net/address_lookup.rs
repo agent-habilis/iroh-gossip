@@ -113,6 +113,7 @@ impl GossipAddressLookup {
         self.insert(endpoint_info.into(), false);
     }
 
+    /// Data with no address changes nothing, so the address that is stored stays until it expires.
     /// Keeps at most [`MAX_ENDPOINTS`] entries. When full, the oldest entry that another peer
     /// passed on goes first, and such data never pushes out what an endpoint sent itself.
     fn insert(&self, EndpointInfo { endpoint_id, data }: EndpointInfo, from_itself: bool) {
@@ -122,6 +123,9 @@ impl GossipAddressLookup {
             .into_iter()
             .chain(ips.into_iter().map(TransportAddr::Ip))
             .collect();
+        if addrs.is_empty() {
+            return;
+        }
         let mut kept = EndpointData::new(addrs);
         kept.set_user_data(data.user_data().cloned());
         let entry = StoredEndpointInfo {
@@ -136,9 +140,6 @@ impl GossipAddressLookup {
             } else if stored.data == entry.data {
                 stored.last_updated = entry.last_updated;
             }
-            return;
-        }
-        if !from_itself && entry.data.addrs().next().is_none() {
             return;
         }
         if guard.len() >= MAX_ENDPOINTS {
@@ -212,7 +213,7 @@ impl AddressLookup for GossipAddressLookup {
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
-pub(super) struct AddrInfo {
+pub(crate) struct AddrInfo {
     pub(super) relay_url: Option<RelayUrl>,
     pub(super) direct_addresses: BTreeSet<SocketAddr>,
 }
@@ -226,7 +227,11 @@ impl From<EndpointAddr> for AddrInfo {
     }
 }
 
-pub(super) fn encode_peer_data(info: &AddrInfo) -> PeerData {
+/// An info with no address gives empty data, which no layer stores.
+pub(crate) fn encode_peer_data(info: &AddrInfo) -> PeerData {
+    if info.relay_url.is_none() && info.direct_addresses.is_empty() {
+        return PeerData::default();
+    }
     let bytes = postcard::to_stdvec(info).expect("serializing AddrInfo may not fail");
     PeerData::new(bytes)
 }
@@ -248,7 +253,7 @@ mod tests {
     use n0_future::StreamExt;
     use rand::{RngExt, SeedableRng};
 
-    use super::{GossipAddressLookup, RetentionOpts, MAX_IP_ADDRS};
+    use super::{encode_peer_data, AddrInfo, GossipAddressLookup, RetentionOpts, MAX_IP_ADDRS};
 
     #[tokio::test]
     async fn test_retention() {
@@ -260,7 +265,7 @@ mod tests {
 
         let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let k1 = SecretKey::from_bytes(&rng.random());
-        let a1 = EndpointAddr::new(k1.public());
+        let a1 = EndpointAddr::new(k1.public()).with_ip_addr(SocketAddr::from(([10, 0, 0, 1], 1)));
 
         disco.add(a1);
 
@@ -279,6 +284,71 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(700)).await;
 
         assert!(disco.resolve(k1.public()).is_none());
+    }
+
+    #[tokio::test]
+    async fn another_peer_fills_own_data_that_has_no_address() {
+        let disco = GossipAddressLookup::new();
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        let addr = SocketAddr::from(([10, 0, 0, 1], 1));
+        disco.add(EndpointAddr::new(id));
+        disco.add_from_other(EndpointAddr::new(id).with_ip_addr(addr));
+        let item = disco.resolve(id).expect("an entry").next().await;
+        let info = item.expect("an item").expect("no error");
+        assert_eq!(info.ip_addrs().copied().collect::<Vec<_>>(), [addr]);
+    }
+
+    #[tokio::test]
+    async fn own_data_with_no_address_keeps_the_addresses() {
+        let disco = GossipAddressLookup::new();
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        let addr = SocketAddr::from(([10, 0, 0, 1], 1));
+        disco.add(EndpointAddr::new(id).with_ip_addr(addr));
+        disco.add(EndpointAddr::new(id));
+        let item = disco.resolve(id).expect("an entry").next().await;
+        let info = item.expect("an item").expect("no error");
+        assert_eq!(info.ip_addrs().copied().collect::<Vec<_>>(), [addr]);
+    }
+
+    #[tokio::test]
+    async fn data_with_no_address_does_not_renew_an_entry() {
+        let disco = GossipAddressLookup::new();
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        disco.add(EndpointAddr::new(id).with_ip_addr(SocketAddr::from(([10, 0, 0, 1], 1))));
+        let renewed = || disco.endpoints.read().expect("poisoned")[&id].last_updated;
+        let first = renewed();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        disco.add(EndpointAddr::new(id));
+        disco.add_from_other(EndpointAddr::new(id));
+        assert_eq!(renewed(), first);
+    }
+
+    #[tokio::test]
+    async fn own_addresses_win_over_the_ones_from_another_peer() {
+        let disco = GossipAddressLookup::new();
+        let id = SecretKey::from_bytes(&[1; 32]).public();
+        let own = SocketAddr::from(([10, 0, 0, 1], 1));
+        let other = SocketAddr::from(([10, 0, 0, 2], 2));
+        let own_data = || EndpointAddr::new(id).with_ip_addr(own);
+        let other_data = || EndpointAddr::new(id).with_ip_addr(other);
+        let stored = || {
+            disco.endpoints.read().expect("poisoned")[&id]
+                .data
+                .ip_addrs()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        disco.add_from_other(other_data());
+        disco.add(own_data());
+        assert_eq!(stored(), [own], "own data after other data");
+        disco.add_from_other(other_data());
+        assert_eq!(stored(), [own], "other data after own data");
+    }
+
+    #[test]
+    fn peer_data_with_no_address_is_empty() {
+        let data = encode_peer_data(&AddrInfo::default());
+        assert!(data.as_bytes().is_empty(), "{:?}", data.as_bytes());
     }
 
     #[tokio::test]
