@@ -1,4 +1,12 @@
 //! When a peer with a busy queue stops to count for the room of a topic.
+//!
+//! The writer has 2 limits of its own for a peer that takes nothing: it closes the connection
+//! after a write without progress for [`WRITE_TIMEOUT`] (60 s), and after a wait for a stream
+//! for [`OPEN_TIMEOUT`] (15 s). This rule comes first and closes nothing: it only stops a sender
+//! from waiting for that peer.
+//!
+//! [`WRITE_TIMEOUT`]: super::wire::WRITE_TIMEOUT
+//! [`OPEN_TIMEOUT`]: super::wire::OPEN_TIMEOUT
 
 use std::time::Duration;
 
