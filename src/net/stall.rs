@@ -60,7 +60,10 @@ mod tests {
             "bytes alone do not end a stall"
         );
         assert!(!stall.observe(late, false, 2 * STALL_MIN_BYTES));
-        assert!(!stall.observe(late, true, 2 * STALL_MIN_BYTES), "starts over");
+        assert!(
+            !stall.observe(late, true, 2 * STALL_MIN_BYTES),
+            "starts over"
+        );
     }
 
     #[test]
