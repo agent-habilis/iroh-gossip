@@ -49,6 +49,7 @@ mod handover;
 mod lagged;
 mod peer_data;
 mod retire;
+mod room;
 mod scheduling;
 mod shutdown;
 mod streams;

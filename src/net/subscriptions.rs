@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::{peers::PeerState, ProtoEvent};
 use crate::{
-    api::{Command, Event},
+    api::{Command, Event, SendRoom},
     proto::{self, TopicId},
 };
 
@@ -28,6 +28,9 @@ pub(super) const TOPIC_EVENT_CAP: usize = 256;
 
 /// How often a waiting broadcast checks the current queue pressure again.
 pub(super) const BROADCAST_RECHECK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How often the actor looks again for a stalled peer whose queue drained.
+pub(super) const STALLED_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long one broadcast may wait for queue pressure to ease.
 ///
@@ -41,6 +44,10 @@ pub(super) struct TopicHandles {
     /// subscriber that missed events finds here at least what it missed.
     pub(super) neighbors: watch::Sender<IndexSet<EndpointId>>,
     pub(super) events: broadcast::Sender<ProtoEvent>,
+    /// See [`SendRoom`].
+    pub(super) room: watch::Sender<SendRoom>,
+    /// The local broadcasts that the actor handled, see [`SendRoom::admitted`].
+    pub(super) admitted: u64,
     /// Counts subscription command receivers, including those waiting to publish.
     ///
     /// A receiver remains counted until the actor processes its end.
@@ -59,6 +66,8 @@ impl TopicHandles {
         let (events, _) = broadcast::channel(capacity.max(1));
         Self {
             neighbors: Default::default(),
+            room: Default::default(),
+            admitted: 0,
             command_receivers: 0,
             events,
         }

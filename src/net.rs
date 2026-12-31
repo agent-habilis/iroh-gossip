@@ -9,7 +9,7 @@ use iroh::{
 };
 use n0_error::e;
 use n0_future::task::{self, AbortOnDropHandle};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error_span, warn, Instrument};
 
 use self::{
@@ -17,7 +17,7 @@ use self::{
     address_lookup::GossipAddressLookup,
 };
 use crate::{
-    api::{Command, Event, GossipTopic, JoinOptions},
+    api::{Command, Event, GossipTopic, JoinOptions, SendRoom},
     metrics::Metrics,
     proto::{self, BroadcastConfig, MembershipConfig, TopicId},
     Error,
@@ -30,7 +30,6 @@ mod dial_log;
 mod dialer;
 mod peers;
 mod queue;
-#[cfg_attr(not(test), expect(dead_code, reason = "the room of a topic uses it"))]
 mod stall;
 mod subscriptions;
 mod wire;
@@ -94,7 +93,7 @@ struct Join {
     commands_rx: mpsc::Receiver<Command>,
     /// The actor answers once it registered the topic and applied the join. It answers with an
     /// error if the node has the topic with another mode.
-    registered: oneshot::Sender<Result<(), Error>>,
+    registered: oneshot::Sender<Result<watch::Receiver<SendRoom>, Error>>,
 }
 
 #[derive(Debug)]
@@ -395,12 +394,13 @@ impl Gossip {
             }))
             .await
             .map_err(|_| e!(Error::Closed))?;
-        registered_rx.await.map_err(|_| e!(Error::Closed))??;
+        let room = registered_rx.await.map_err(|_| e!(Error::Closed))??;
         Ok(GossipTopic::new(
             commands_tx,
             events_rx,
             self.inner.max_content,
             opts.lazy_only,
+            room,
         ))
     }
 

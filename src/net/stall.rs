@@ -19,6 +19,11 @@ pub(super) struct Stall {
 }
 
 impl Stall {
+    /// Returns what the last [`Self::observe`] returned.
+    pub(super) fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
     /// Returns whether the peer is stalled, from a queue that is `busy` and that `left` bytes
     /// have left.
     ///

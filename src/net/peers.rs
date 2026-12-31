@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     conn::Takeover,
     queue::{Pushed, QueueLease, SendQueue},
+    stall::Stall,
     ProtoMessage,
 };
 use crate::proto::TopicId;
@@ -36,6 +37,8 @@ pub(super) type ConnId = usize;
 #[derive(Debug)]
 pub(super) struct PeerState {
     pub(super) queue: SendQueue,
+    /// Whether the queue counts for the room of a topic.
+    pub(super) stall: Stall,
     /// Closes every connection of the peer when cancelled, also the receive-only ones.
     ///
     /// An abort cancels it, and puts a new token in its place for later connections.
@@ -79,6 +82,7 @@ impl PeerState {
         queue.close();
         Self {
             queue,
+            stall: Stall::default(),
             aborted,
             writer: None,
             takeovers: Vec::new(),
@@ -157,6 +161,7 @@ impl PeerState {
     pub(super) fn discard_queue(&mut self, now: Instant) {
         self.queue = SendQueue::new(self.queue.size());
         self.queue.close();
+        self.stall = Stall::default();
         self.open_topic_streams.clear();
         self.writer = None;
         self.retain_if_idle(now);

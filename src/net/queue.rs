@@ -367,7 +367,6 @@ impl SendQueue {
     /// Returns the bytes of the messages that left the queue: written, or given up by the writer.
     ///
     /// The count wraps, so compare 2 of them with `wrapping_sub`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the room of a topic reads it"))]
     pub(super) fn left_bytes(&self) -> usize {
         self.capacity.left.load(Ordering::Relaxed)
     }
