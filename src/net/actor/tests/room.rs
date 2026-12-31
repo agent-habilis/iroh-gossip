@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    api::SendRoom,
+    api::{SendRoom, SendRoomWatch},
     net::stall::{STALL_AFTER, STALL_MIN_BYTES},
 };
 
@@ -235,10 +235,56 @@ async fn a_sender_follows_the_room_of_its_topic() -> Result {
     assert_eq!(room.current().admitted, 1);
 
     drop(actor_task);
+    let last = room.current();
     let closed = timeout(Duration::from_secs(5), room.changed())
         .await
         .std_context("the watch stayed open")?;
     assert!(closed.is_err(), "{closed:?}");
+    assert_eq!(room.current(), last, "a closed watch keeps its last value");
     cancel.cancel();
+    Ok(())
+}
+
+/// `admitted` counts the 2 together, and a later subscription starts from the count as it is.
+#[tokio::test]
+#[traced_test]
+async fn admitted_counts_every_subscription_of_a_topic() -> Result {
+    let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(2);
+    let (relay_map, _relay_url, _relay) = iroh::test_utils::run_relay_server()
+        .await
+        .std_context("relay")?;
+    let cancel = CancellationToken::new();
+    let (gossip, _ep, _ep_task, _actor_task) =
+        Gossip::t_new(rng, Default::default(), relay_map, &cancel).await?;
+    let first = gossip.subscribe([1; 32].into(), vec![]).await?;
+    let (first, _first_events) = first.split();
+    let mut of_first = first.send_room();
+    first.broadcast(Bytes::from_static(b"1")).await?;
+    first.broadcast(Bytes::from_static(b"2")).await?;
+    let admitted = |count| move |room: &SendRoom| room.admitted == count;
+    wait_for_room(&mut of_first, admitted(2)).await?;
+
+    let second = gossip.subscribe([1; 32].into(), vec![]).await?;
+    let mut of_second = second.send_room();
+    assert_eq!(of_second.current().admitted, 2, "the base of the second");
+    let (second, _second_events) = second.split();
+    first.broadcast(Bytes::from_static(b"3")).await?;
+    second.broadcast(Bytes::from_static(b"4")).await?;
+    wait_for_room(&mut of_first, admitted(4)).await?;
+    wait_for_room(&mut of_second, admitted(4)).await?;
+    cancel.cancel();
+    Ok(())
+}
+
+async fn wait_for_room(watch: &mut SendRoomWatch, wanted: impl Fn(&SendRoom) -> bool) -> Result {
+    let wait = async {
+        while !wanted(&watch.current()) {
+            watch.changed().await?;
+        }
+        Ok::<_, crate::error::Error>(())
+    };
+    timeout(Duration::from_secs(5), wait)
+        .await
+        .std_context("the room in time")??;
     Ok(())
 }
