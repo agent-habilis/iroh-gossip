@@ -30,6 +30,8 @@ mod dial_log;
 mod dialer;
 mod peers;
 mod queue;
+#[cfg_attr(not(test), expect(dead_code, reason = "the room of a topic uses it"))]
+mod stall;
 mod subscriptions;
 mod wire;
 
