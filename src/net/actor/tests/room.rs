@@ -57,7 +57,7 @@ async fn read_one(actor: &Actor, peer: EndpointId) -> bool {
         return false;
     }
     reader.wait_next().await;
-    reader.advance();
+    reader.written();
     true
 }
 

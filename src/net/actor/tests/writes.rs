@@ -379,3 +379,46 @@ async fn announced(reader: &mut queue::QueueReader) -> Vec<plumtree::MessageId> 
     }
     ids
 }
+
+/// A message that the writer gives up is no progress of the peer.
+#[tokio::test]
+#[traced_test]
+async fn a_message_that_the_writer_gives_up_did_not_leave() -> Result {
+    let pair = TestPair::new(1).await?;
+    let (conn, peer_conn) = pair.connect().await?;
+    let topic: TopicId = blake3::hash(b"given_up").into();
+    let mut queue = SendQueue::new(queue::MIN_QUEUE_SIZE);
+    // Over the limit of the writer, so it writes no byte of it.
+    for message in [join_message(topic, 4096), join_message(topic, 0)] {
+        assert!(matches!(queue.send(message), Pushed::Queued));
+    }
+    let send_loop = SendLoop::new(conn, queue.lease(), 1024, unset_streams(), Vec::new());
+    let _send = AbortOnDropHandle::new(spawn(async move { send_loop.run().await }));
+
+    let mut stream = peer_conn.accept_uni().await.std_context("accept")?;
+    let mut buffer = BytesMut::new();
+    wire::StreamHeader::read(&mut stream, &mut buffer, TEST_FRAME_LIMIT)
+        .await
+        .std_context("read header")?;
+    let read: Option<TopicMessage> = wire::read_message(&mut stream, &mut buffer, TEST_FRAME_LIMIT)
+        .await
+        .std_context("read frame")?;
+    assert!(read.is_some(), "the small message came");
+    // What a small one takes in a queue, from a queue with only that.
+    let alone = SendQueue::new(queue::MIN_QUEUE_SIZE);
+    assert!(matches!(alone.send(join_message(topic, 0)), Pushed::Queued));
+    let mut reader = alone.try_reader().expect("no writer reads the queue");
+    reader.wait_next().await;
+    reader.written();
+    let small = alone.left_bytes();
+    let ended = async {
+        while queue.left_bytes() < small {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), ended)
+        .await
+        .std_context("the writer did not end the message")?;
+    assert_eq!(queue.left_bytes(), small, "only the written one");
+    Ok(())
+}

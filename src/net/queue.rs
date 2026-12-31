@@ -364,7 +364,8 @@ impl SendQueue {
         set_if_changed(&self.closed, false);
     }
 
-    /// Returns the bytes of the messages that left the queue: written, or given up by the writer.
+    /// Returns the bytes of the messages that the writer wrote. A message that it gave up does
+    /// not count: the peer did not take it.
     ///
     /// The count wraps, so compare 2 of them with `wrapping_sub`.
     pub(super) fn left_bytes(&self) -> usize {
@@ -499,13 +500,20 @@ impl QueueReader {
         }
     }
 
-    /// Ends the current message, written or dropped, which releases its reservation.
-    pub(super) fn advance(&mut self) {
-        if let Some(QueueItem::Message(message)) = self.unfinished.take() {
+    /// Ends the current message, which was written: its bytes count as
+    /// [`SendQueue::left_bytes`].
+    pub(super) fn written(&mut self) {
+        if let Some(QueueItem::Message(message)) = &self.unfinished {
             let reservation = &message.reservation;
             let size = Reservation::size_of(reservation.encoded_len);
             reservation.capacity.left.fetch_add(size, Ordering::Relaxed);
         }
+        self.advance();
+    }
+
+    /// Ends the current message, written or given up, which releases its reservation.
+    pub(super) fn advance(&mut self) {
+        self.unfinished = None;
     }
 
     /// Returns whether no message waits to be written.
@@ -669,8 +677,15 @@ mod tests {
         let mut reader = queue.try_reader().unwrap();
         reader.unfinished = reader.rx.try_recv().ok();
         assert_eq!(queue.left_bytes(), 0, "a message that is still written");
-        reader.advance();
+        reader.written();
         assert_eq!(queue.left_bytes(), size(&first));
+        reader.unfinished = reader.rx.try_recv().ok();
+        reader.advance();
+        assert_eq!(
+            queue.left_bytes(),
+            size(&first),
+            "a message that the writer gave up"
+        );
         drop(reader);
         queue.drop_unsent(topic, |_| true);
         assert_eq!(queue.left_bytes(), size(&first), "a dropped message");
